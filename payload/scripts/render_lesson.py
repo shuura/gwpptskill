@@ -1,0 +1,2936 @@
+"""Universal lesson PPTX renderer: turns a concise lesson_plan.json into an editable native PPTX.
+
+Supports L1 / L2 / L3 masters, shared study/summary pages, and all 9 core slide types:
+  cover, section, fulltext, reading, study_split, study_wide, prompt, appreciation, summary
+
+Usage:
+  python scripts/render_lesson.py plan.json output.pptx [--state-map state-map.json]
+"""
+import argparse
+import json
+import math
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from course_review import check as check_placeholders
+from native import by_id, next_state, page_from, put_notes, saved_copy
+from ooxml_inject import (
+    PRE_PREFIX,
+    cleanup_preinjected,
+    clone_preinjected,
+    find_preinjected,
+    inject_prototypes,
+)
+from study_group import (
+    BODY,
+    DARK,
+    DEFINITION_FACE,
+    GRAY,
+    MASTERS,
+    MATERIAL,
+    PINYIN_E_CHARS,
+    PINYIN_E_FONT,
+    PINYIN_FONT,
+    PINYIN_RE,
+    RED,
+    SHARED,
+    apply_pinyin_fonts,
+    char_span,
+    characters,
+    geometry,
+    locate,
+    normalize,
+    normalize_pinyin_parens,
+    paste,
+    place_syntax,
+    require,
+    set_geometry,
+    words,
+)
+
+# Master file mapping
+LEVEL_MASTERS = {
+    'L1': MASTERS / 'L1占位母版.pptx',
+    'L2': MASTERS / 'L2占位母版.pptx',
+    'L3': MASTERS / 'L3占位母版.pptx',
+}
+
+# Reading yellow structure label shape ID & native dashed frame ID on page 4 of each master
+READING_LABEL_ID = {'L1': 20, 'L2': 28, 'L3': 18}
+READING_FRAME_ID = {'L2': 22, 'L3': 33}
+
+# Shared page index for right-board category capsules (shape ID 3 on SHARED pages 2..7)
+CATEGORY_PAGE = {
+    '古今异义': 2,
+    '通假字': 3,
+    '词类活用': 4,
+    '使动用法': 5,
+    '意动用法': 6,
+    '一字多义': 7,
+}
+
+# Brush highlight shape IDs on page 2 of 小古文模板素材.pptx (item32..item35)
+BRUSH_ID = {
+    'blue': 34, 'item32': 34,
+    'green': 37, 'item33': 37,
+    'orange': 40, 'item34': 40,
+    'red': 62, 'item35': 62,
+}
+
+# Callout shape IDs on page 1 of 小古文模板素材.pptx (item27..item31)
+CALLOUT_ID = {
+    'blue': 13, 'item27': 13,
+    'orange': 14, 'item28': 14,
+    'yellow': 17, 'item29': 17,
+    'orange_grad': 15, 'item30': 15,
+    'green_grad': 16, 'green_q': 16, 'item31': 16,
+}
+
+# Hierarchy tag shape IDs on page 9 of 小古文模板素材.pptx (item12..item25)
+HIERARCHY_TAG = {
+    'l1_orange_outline': [5], 'item12': [5],
+    'l1_orange': [8], 'item13': [8],
+    'l1_green_outline': [28, 29], 'item14': [28, 29],
+    'l1_green': [30, 31, 32], 'item15': [30, 31, 32],
+    'l1_blue_outline': [38, 39], 'item16': [38, 39],
+    'l1_blue': [40, 41, 42], 'item17': [40, 41, 42],
+    'l1_red_outline': [46, 47], 'item18': [46, 47],
+    'l1_red': [48, 49, 50], 'item19': [48, 49, 50],
+    'l2_orange': [15, 16], 'item20': [15, 16],
+    'l2_green': [34, 35], 'item21': [34, 35],
+    'l2_blue': [43, 44], 'item22': [43, 44],
+    'l3_orange': [4, 17], 'item23': [4, 17],
+    'l3_green': [27, 36], 'item24': [27, 36],
+    'l3_blue': [37, 45], 'item25': [37, 45],
+}
+
+# Canonical board aliases mapping all 13 boards (item01..item11, item36..item37) + item26 sequence card
+BOARD_KIND_MAP = {
+    'item01': 'character', 'character': 'character',
+    'item02': 'blue_dashed', 'blue_dashed': 'blue_dashed', 'reason_blue': 'blue_dashed', 'definitions': 'definitions',
+    'item03': 'question_bar', 'question_bar': 'question_bar', 'interactive': 'question_bar',
+    'item04': 'reading_task', 'reading_task': 'reading_task', 'think': 'reading_task',
+    'item05': 'moral', 'moral': 'moral', 'moral_green': 'moral',
+    'item06': 'title_note', 'title_note': 'title_note', 'note_tag': 'title_note',
+    'item07': 'idiom', 'idiom': 'idiom',
+    'item08': 'syntax', 'syntax': 'syntax',
+    'item09': 'allusion', 'allusion': 'allusion',
+    'item10': 'pin_moral', 'pin_moral': 'pin_moral',
+    'item11': 'sentence_gloss', 'sentence_gloss': 'sentence_gloss', 'translation': 'sentence_gloss',
+    'item36': 'focus_note', 'focus_note': 'focus_note', 'point_board': 'focus_note', 'explain_board': 'focus_note',
+    'item37': 'reading_frame', 'reading_frame': 'reading_frame',
+    'item26': 'sequence_card', 'sequence_card': 'sequence_card', 'order_card': 'sequence_card',
+}
+
+
+def keep_ids(slide, ids):
+    for sh in list(slide.Shapes):
+        if sh.Id not in ids and not str(sh.Name).startswith(PRE_PREFIX):
+            sh.Delete()
+
+
+def _inject_inline_pinyin(def_text, pinyin_str):
+    """Attach inline parenthesized pinyin right after the headword before '：' (e.g. 衣(yì)：穿。)."""
+    py = (pinyin_str or '').strip().strip('()（）')
+    if not py:
+        return normalize_pinyin_parens(def_text)
+    norm = normalize_pinyin_parens(def_text)
+    if f'({py})' in norm:
+        return norm
+    for sep in ('：', ':'):
+        pos = norm.find(sep)
+        if pos > 0:
+            return f'{norm[:pos]}({py}){norm[pos:]}'
+    return f'{norm}({py})'
+
+
+def clone_textbox(dst_slide, src_sh):
+    """Clone a plain formatted textbox across slides without touching the Windows clipboard."""
+    l, t, w, h = geometry(src_sh)
+    dst = dst_slide.Shapes.AddTextbox(1, l, t, w, h)
+    dst.Fill.Visible = 0
+    dst.Line.Visible = 0
+    stf, dtf = src_sh.TextFrame2, dst.TextFrame2
+    for attr in ('AutoSize', 'WordWrap', 'VerticalAnchor', 'MarginLeft', 'MarginRight', 'MarginTop', 'MarginBottom'):
+        try:
+            setattr(dtf, attr, getattr(stf, attr))
+        except Exception:
+            pass
+    str_ = stf.TextRange
+    dtr = dtf.TextRange
+    txt = words(src_sh)
+    dtr.Text = txt
+    if txt:
+        sf, df = str_.Font, dtr.Font
+        for attr in ('Name', 'NameFarEast', 'NameAscii', 'Size', 'Bold', 'Spacing'):
+            try:
+                val = getattr(sf, attr)
+                if val is not None and val != '':
+                    setattr(df, attr, val)
+            except Exception:
+                pass
+        try:
+            df.Fill.ForeColor.RGB = sf.Fill.ForeColor.RGB
+        except Exception:
+            pass
+        spf, dpf = str_.ParagraphFormat, dtr.ParagraphFormat
+        for attr in ('Alignment', 'LeftIndent', 'RightIndent', 'FirstLineIndent',
+                     'LineRuleBefore', 'LineRuleAfter', 'LineRuleWithin',
+                     'SpaceBefore', 'SpaceAfter', 'SpaceWithin'):
+            try:
+                setattr(dpf, attr, getattr(spf, attr))
+            except Exception:
+                pass
+        try:
+            dst.TextFrame.TextRange.ParagraphFormat.HangingPunctuation = (
+                src_sh.TextFrame.TextRange.ParagraphFormat.HangingPunctuation
+            )
+        except Exception:
+            pass
+        apply_pinyin_fonts(dst, base_font=str(sf.NameFarEast or sf.Name or BODY))
+    return dst
+
+
+def set_text_box(sh, text, *, font=BODY, size=24, line=None, align=1, indent=0, color=DARK, anchor=1, after=0, bold=0):
+    tf = sh.TextFrame2
+    for attr, val in (('AutoSize', 0), ('WordWrap', -1)):
+        try:
+            setattr(tf, attr, val)
+        except Exception:
+            pass
+    tf.VerticalAnchor = anchor
+    tf.MarginLeft = tf.MarginRight = tf.MarginTop = tf.MarginBottom = 0
+    tr = tf.TextRange
+    norm_txt = normalize(text)
+    tr.Text = norm_txt
+    if not text:
+        return
+    tr.Font.Name = tr.Font.NameFarEast = font
+    tr.Font.Size = size
+    tr.Font.Bold = bold
+    tr.Font.Spacing = 0
+    tr.Font.Fill.ForeColor.RGB = color
+    pf = tr.ParagraphFormat
+    pf.Alignment = align
+    pf.LeftIndent = pf.RightIndent = 0
+    pf.FirstLineIndent = indent
+    pf.LineRuleBefore = pf.LineRuleAfter = pf.LineRuleWithin = 0
+    pf.SpaceBefore = 0
+    pf.SpaceAfter = after
+    pf.SpaceWithin = line if line is not None else round(size * 1.45, 1)
+    try:
+        sh.TextFrame.TextRange.ParagraphFormat.HangingPunctuation = 0
+    except Exception:
+        pass
+    # Automatically apply PINYIN_FONT (+ PINYIN_E_FONT for e-series vowels) to any pinyin inside text
+    apply_pinyin_fonts(sh, base_font=font)
+
+
+def walk_text_shapes(shape):
+    """Yield all leaf shapes with a text frame, recursing into nested groups."""
+    if shape.Type == 6:
+        for i in range(1, shape.GroupItems.Count + 1):
+            yield from walk_text_shapes(shape.GroupItems.Item(i))
+    elif shape.HasTextFrame:
+        yield shape
+
+
+def set_group_text(shape, text):
+    """Replace text in a shape or the first non-empty text-bearing leaf in a (possibly nested) group."""
+    for it in walk_text_shapes(shape):
+        if words(it).strip():
+            it.TextFrame.TextRange.Text = normalize(text)
+            return
+    for it in walk_text_shapes(shape):
+        it.TextFrame.TextRange.Text = normalize(text)
+        return
+
+
+def ink_box(sh):
+    tr = sh.TextFrame2.TextRange
+    return tr.BoundLeft, tr.BoundTop, tr.BoundLeft + tr.BoundWidth, tr.BoundTop + tr.BoundHeight
+
+
+LEFT_PUNCT = set('，。、；：”’」』）》')
+MID_PUNCT = set('！？')
+OPEN_PUNCT = set('“‘「『（《')
+
+# Per-run in-memory caches (cleared at the start of render_plan)
+_CHAR_BOXES_CACHE = {}
+_LAYOUT_CACHE = {}
+
+
+def clear_render_caches():
+    _CHAR_BOXES_CACHE.clear()
+    _LAYOUT_CACHE.clear()
+
+
+def char_boxes(sh):
+    full = words(sh)
+    tf = sh.TextFrame2
+    tr2 = tf.TextRange
+    size = float(tr2.Font.Size)
+    pf = tr2.ParagraphFormat
+    # PowerPoint's g.BoundHeight includes SpaceAfter on the last line of non-final paragraphs
+    # and drops trailing leading on the very last line of the textbox, whereas the glyph's visual
+    # vertical center relative to BoundTop depends ONLY on (size, line_pitch) uniformly across ALL lines.
+    try:
+        lr_within = int(pf.LineRuleWithin)
+        sw_val = float(pf.SpaceWithin or 0.0)
+        if lr_within == 0 and sw_val > 0:
+            line_pitch = sw_val
+        else:
+            line_pitch = size * 1.35 * max(0.8, sw_val or 1.0)
+    except Exception:
+        lr_within, sw_val, line_pitch = 0, size * 1.45, size * 1.45
+    line_pitch = max(size * 1.12, line_pitch)
+
+    l0, t0 = float(sh.Left), float(sh.Top)
+    anchor = int(tf.VerticalAnchor)
+    try:
+        hp = int(sh.TextFrame.TextRange.ParagraphFormat.HangingPunctuation)
+    except Exception:
+        hp = 0
+    cache_key = (
+        full,
+        round(float(sh.Width), 2),
+        round(size, 2),
+        lr_within,
+        round(line_pitch, 2),
+        round(float(pf.SpaceAfter or 0.0), 2),
+        round(float(pf.FirstLineIndent or 0.0), 2),
+        int(pf.Alignment),
+        anchor,
+        round(float(sh.Height), 2) if anchor != 1 else None,
+        str(tr2.Font.NameFarEast or ''),
+        round(float(tf.MarginLeft or 0.0), 1),
+        round(float(tf.MarginTop or 0.0), 1),
+        round(float(tf.MarginRight or 0.0), 1),
+        hp,
+    )
+    cached_rel = _CHAR_BOXES_CACHE.get(cache_key)
+    if cached_rel is not None:
+        return [None if b is None else (b[0] + l0, b[1] + t0, b[2] + l0, b[3] + t0) for b in cached_rel]
+
+    char = characters(sh)
+    # Pixel-calibrated across PowerPoint exports (18.5pt-26pt, 1.2x-1.62x leading, SpaceAfter=0..8):
+    # (glyph_center - BoundTop) = 0.65 * line_pitch - 0.20 * size  (max error <= 0.35pt on every line)
+    cy_offset = 0.65 * line_pitch - 0.20 * size
+    boxes = []
+    rel_boxes = []
+    for i, c in enumerate(full):
+        if c in ('\r', '\n'):
+            boxes.append(None)
+            rel_boxes.append(None)
+            continue
+        g = char(*char_span(full, i, 1))
+        x, y, w = g.BoundLeft, g.BoundTop, g.BoundWidth
+        x0, x1 = x, x + w
+        # Tighten CJK full-width punctuation to its actual glyph ink so highlights cover the mark without painting trailing blank space
+        if c in LEFT_PUNCT:
+            x1 = x + w * 0.45
+        elif c in MID_PUNCT:
+            x1 = x + w * 0.58
+        elif c in OPEN_PUNCT:
+            x0 = x + w * 0.45
+        cy = y + cy_offset
+        glyph_top = cy - size * 0.52
+        glyph_bot = cy + size * 0.52
+        boxes.append((x0, glyph_top, x1, glyph_bot))
+        rel_boxes.append((x0 - l0, glyph_top - t0, x1 - l0, glyph_bot - t0))
+    _CHAR_BOXES_CACHE[cache_key] = rel_boxes
+    return boxes
+
+
+def group_lines(boxes):
+    lines = []
+    for box in boxes:
+        if box is None:
+            continue
+        x, y, r, b = box
+        if lines and abs(y - lines[-1][1]) < 2.0:
+            lines[-1] = (min(lines[-1][0], x), min(lines[-1][1], y), max(lines[-1][2], r), max(lines[-1][3], b))
+        else:
+            lines.append((x, y, r, b))
+    return lines
+
+
+def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_height,
+                      top_reserve, bottom_reserve, min_side_pad,
+                      max_fill_ratio, sz_cands, line_ratio_fn,
+                      width_deltas=None, padding='normal'):
+    """Strict left-aligned breathing-room layout:
+    1) Hard minimum left/right/top/bottom breathing margins (never expand outward into margins)
+    2) Keep strict left alignment (align=1) + native Kinsoku (no leading punctuation, no manual breaks)
+    3) Priority: uniform breathing margins > smooth right-edge rag > gentle orphan avoidance
+    4) Shift text box horizontally so actual glyph ink block is visually centered inside the frame
+    """
+    pad_scale = {'loose': 1.15, 'normal': 1.0, 'compact': 0.85}.get(padding or 'normal', 1.0)
+    eff_side = min_side_pad * pad_scale
+    eff_ratio = min(0.86, max_fill_ratio / pad_scale) if pad_scale > 1.0 else min(0.86, max_fill_ratio * (1.0 / pad_scale if pad_scale < 1.0 else 1.0))
+    inner_l = frame_left + eff_side
+    inner_r = frame_left + frame_width - eff_side
+    max_w = inner_r - inner_l
+    avail_top = frame_top + top_reserve
+    avail_h = frame_height - top_reserve - bottom_reserve
+    frame_cx = frame_left + frame_width / 2.0
+
+    base_w = min(max_w, frame_width * eff_ratio)
+    base_x = frame_cx - base_w / 2.0
+
+    # Keep narrow delta band so sibling slides maintain consistent visual margin width (no sudden skinny column)
+    if width_deltas is None:
+        width_deltas = (0.0, -8.0, -16.0) if base_w > 450 else (0.0, -6.0)
+
+    line_sig = tuple(round(float(line_ratio_fn(sz)), 4) for sz in sz_cands)
+    layout_key = (
+        normalize(text),
+        round(float(frame_left), 2), round(float(frame_width), 2),
+        round(float(frame_top), 2), round(float(frame_height), 2),
+        round(float(top_reserve), 2), round(float(bottom_reserve), 2),
+        round(float(min_side_pad), 2), round(float(max_fill_ratio), 4),
+        tuple(sz_cands), tuple(width_deltas), padding or 'normal', line_sig,
+    )
+    cached_layout = _LAYOUT_CACHE.get(layout_key)
+    if cached_layout is not None:
+        new_x, bw, sz, lr, actual_h = cached_layout
+        set_geometry(sh, new_x, avail_top, bw, avail_h)
+        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+        return new_x, bw, sz, actual_h
+
+    fitting = []
+    set_geometry(sh, base_x, avail_top, base_w, avail_h)
+    for sz in sz_cands:
+        lr = line_ratio_fn(sz)
+        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+        h = ink_box(sh)[3] - ink_box(sh)[1]
+        if h <= avail_h:
+            if not fitting or (fitting[0] - sz <= 3.0 and len(fitting) < 3):
+                fitting.append(sz)
+            else:
+                break
+    if not fitting:
+        fitting = [sz_cands[-1]]
+
+    best = None
+    for s_rank, sz in enumerate(fitting):
+        lr = line_ratio_fn(sz)
+        for dw in width_deltas:
+            cw = base_w + dw
+            cx = frame_cx - cw / 2.0
+            set_geometry(sh, cx, avail_top, cw, avail_h)
+            set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+            actual_h = ink_box(sh)[3] - ink_box(sh)[1]
+            if actual_h > avail_h and len(fitting) > 1:
+                continue
+            boxes = char_boxes(sh)
+            line_lefts, line_rights, line_counts = [], [], []
+            last_y = None
+            for bx in boxes:
+                if bx is None:
+                    continue
+                x0, y, r, _ = bx
+                if last_y is not None and abs(y - last_y) < 2.0:
+                    line_lefts[-1] = min(line_lefts[-1], x0)
+                    line_rights[-1] = max(line_rights[-1], r)
+                    line_counts[-1] += 1
+                else:
+                    line_lefts.append(x0)
+                    line_rights.append(r)
+                    line_counts.append(1)
+                    last_y = y
+            n_lines = len(line_counts)
+            rag = (max(line_rights[:-1]) - min(line_rights[:-1])) if n_lines >= 3 else 0.0
+            orphan_pen = 35.0 if (n_lines >= 3 and line_counts[-1] <= 2) else (12.0 if (n_lines >= 3 and line_counts[-1] == 3) else 0.0)
+            score = rag * 2.2 + orphan_pen + s_rank * 18.0 + abs(dw) * 0.5
+            if best is None or score < best[0]:
+                best = (score, cx, cw, sz, lr, actual_h, min(line_lefts), max(line_rights))
+
+    _, bx, bw, sz, lr, actual_h, ink_l, ink_r = best
+    # Visual center shift: center actual glyph ink block [ink_l, ink_r] inside the frame
+    ink_cx = (ink_l + ink_r) / 2.0
+    shift_x = frame_cx - ink_cx
+    new_x = max(inner_l, min(inner_r - bw, bx + shift_x))
+    set_geometry(sh, new_x, avail_top, bw, avail_h)
+    set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+    _LAYOUT_CACHE[layout_key] = (new_x, bw, sz, lr, actual_h)
+    return new_x, bw, sz, actual_h
+
+
+def selector_obj(spec):
+    if isinstance(spec, str):
+        return {'text': spec}
+    return spec
+
+
+def apply_red(sh, reds):
+    full = words(sh)
+    char = characters(sh)
+    for item in reds or []:
+        start, count = locate(full, selector_obj(item), '标红')
+        char(*char_span(full, start, count)).Font.Color.RGB = RED
+
+
+def locate_span(full, item):
+    """Locate either a direct text match or a start..end span across paragraphs."""
+    if isinstance(item, dict) and 'start' in item and 'end' in item:
+        s_idx, _ = locate(full, {'text': item['start'], **({'occurrence': item['start_occ']} if 'start_occ' in item else {})}, '起句')
+        tail_idx = full.find(item['end'], s_idx)
+        require(tail_idx >= 0, f'找不到止句 {item["end"]!r}')
+        return s_idx, tail_idx + len(item['end']) - s_idx
+    if isinstance(item, str):
+        return locate(full, {'text': item}, '高亮/框选')
+    sel = {'text': item['text']}
+    if 'occurrence' in item:
+        sel['occurrence'] = item['occurrence']
+    return locate(full, sel, '高亮/框选')
+
+
+def split_non_ellipsis_spans(full, start, count):
+    """Split a character span around ellipses (…… / … / ...) so highlights never paint over ellipses."""
+    segment = full[start:start + count]
+    spans = []
+    cur = 0
+    for m in re.finditer(r'…+|\.{3,}', segment):
+        if m.start() > cur:
+            sub = segment[cur:m.start()]
+            ls = len(sub) - len(sub.lstrip('\r\n '))
+            rs = len(sub) - len(sub.rstrip('\r\n '))
+            if m.start() - rs > cur + ls:
+                spans.append((start + cur + ls, (m.start() - rs) - (cur + ls)))
+        cur = m.end()
+    if cur < len(segment):
+        sub = segment[cur:]
+        ls = len(sub) - len(sub.lstrip('\r\n '))
+        rs = len(sub) - len(sub.rstrip('\r\n '))
+        if len(segment) - rs > cur + ls:
+            spans.append((start + cur + ls, (len(segment) - rs) - (cur + ls)))
+    return spans or [(start, count)]
+
+
+def _frame_rects_for_span(all_lines, sel_lines, font_size):
+    """Build tight dashed-frame rectangle(s) hugging ONLY the selected text head-to-tail.
+
+    - Single line (full or partial): 1 tight rectangle around [lx, lr].
+    - Multi-line starting mid-line (unrelated prefix on first line) or ending mid-line
+      (unrelated suffix on last line): split partial first/last line into tight small box(es)
+      kissing the main big box cleanly at the inter-line seam, never enclosing unrelated text.
+    """
+    pad_x = 4.0
+    pad_y = 2.5
+    if not sel_lines:
+        return []
+
+    def _match_full(sl):
+        cy = (sl[1] + sl[3]) / 2.0
+        return min(all_lines, key=lambda fl: abs((fl[1] + fl[3]) / 2.0 - cy))
+
+    if len(sel_lines) == 1:
+        x, y, r, b = sel_lines[0]
+        return [(x - pad_x, y - pad_y, r - x + 2.0 * pad_x, b - y + 2.0 * pad_y)]
+
+    first_sl, last_sl = sel_lines[0], sel_lines[-1]
+    first_fl = _match_full(first_sl)
+    last_fl = _match_full(last_sl)
+    # Paragraph 2-char indent has first_sl[0] == first_fl[0], so has_prefix is False for paragraph starts.
+    has_prefix = (first_sl[0] - first_fl[0]) > font_size * 0.55
+    # Short paragraph-end line has last_sl[2] == last_fl[2], so has_suffix is False when nothing follows on that line.
+    has_suffix = (last_fl[2] - last_sl[2]) > font_size * 0.55
+
+    top_part = first_sl if has_prefix else None
+    bot_part = last_sl if has_suffix else None
+    mid = sel_lines[(1 if top_part else 0) : (len(sel_lines) - 1 if bot_part else len(sel_lines))]
+
+    rects = []
+    if top_part and not mid and bot_part:
+        seam = (top_part[3] + bot_part[1]) / 2.0
+        t_top = top_part[1] - pad_y
+        rects.append((top_part[0] - pad_x, t_top, top_part[2] - top_part[0] + 2.0 * pad_x, max(top_part[3] - t_top + 1.0, seam - t_top)))
+        b_bot = bot_part[3] + pad_y
+        b_top = min(bot_part[1] - 1.0, seam)
+        rects.append((bot_part[0] - pad_x, b_top, bot_part[2] - bot_part[0] + 2.0 * pad_x, b_bot - b_top))
+        return rects
+
+    seam_top = ((top_part[3] + mid[0][1]) / 2.0) if (top_part and mid) else None
+    seam_bot = ((mid[-1][3] + bot_part[1]) / 2.0) if (mid and bot_part) else None
+
+    if top_part:
+        t_top = top_part[1] - pad_y
+        t_bot = max(top_part[3] + 1.0, seam_top)
+        rects.append((top_part[0] - pad_x, t_top, top_part[2] - top_part[0] + 2.0 * pad_x, t_bot - t_top))
+
+    if mid:
+        ml = min(l[0] for l in mid)
+        mr = max(l[2] for l in mid)
+        m_top = min(mid[0][1] - 1.0, seam_top) if seam_top is not None else (mid[0][1] - pad_y)
+        m_bot = max(mid[-1][3] + 1.0, seam_bot) if seam_bot is not None else (mid[-1][3] + pad_y)
+        rects.append((ml - pad_x, m_top, mr - ml + 2.0 * pad_x, m_bot - m_top))
+
+    if bot_part:
+        b_top = min(bot_part[1] - 1.0, seam_bot)
+        b_bot = bot_part[3] + pad_y
+        rects.append((bot_part[0] - pad_x, b_top, bot_part[2] - bot_part[0] + 2.0 * pad_x, b_bot - b_top))
+
+    return rects
+
+
+def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜', frame_proto=None):
+    """Add native brush highlights or master's native orange dashed frames behind text_sh."""
+    if not marks_spec:
+        return []
+    full = words(text_sh)
+    boxes = char_boxes(text_sh)
+    all_lines = group_lines(boxes)
+    font_size = float(text_sh.TextFrame2.TextRange.Font.Size)
+    all_rects = []
+    idx = 0
+    for item in marks_spec:
+        if isinstance(item, str):
+            mode, color = 'brush', 'orange'
+        else:
+            mode = item.get('mode', 'brush')
+            color = item.get('color', 'orange')
+        start, count = locate_span(full, item)
+        sub_spans = [(start, count)] if mode == 'frame' else split_non_ellipsis_spans(full, start, count)
+        for s_start, s_count in sub_spans:
+            lines = group_lines(boxes[s_start:s_start + s_count])
+            if not lines:
+                continue
+            if mode == 'frame':
+                rects = _frame_rects_for_span(all_lines, lines, font_size)
+                brush_id = None
+            else:
+                rects = [(x - 1, (y + b - h) / 2, r - x + 2, h) for x, y, r, b in lines for h in [max(16.0, (b - y) * 1.02)]]
+                brush_id = BRUSH_ID.get(color, 40)
+            for rect in rects:
+                idx += 1
+                if mode == 'frame':
+                    if frame_proto is not None:
+                        obj = frame_proto.Duplicate().Item(1)
+                    else:
+                        # Fallback to item37 (material P6 ID 16) so L1/L2/L3 all share the exact standard dashed frame
+                        obj = clone_preinjected(slide, 'M', 6, 16, fallback_deck=material, fallback_paste=paste)
+                    set_geometry(obj, *rect)
+                else:
+                    obj = clone_preinjected(slide, 'M', 2, brush_id, fallback_deck=material, fallback_paste=paste)
+                    set_geometry(obj, *rect)
+                obj.Name = f'{prefix}{idx}'
+                while obj.ZOrderPosition > text_sh.ZOrderPosition:
+                    obj.ZOrder(3)
+                all_rects.append(rect)
+    return all_rects
+
+
+def apply_inline_notes(slide, text_sh, notes_spec):
+    """Place compact light-yellow inline gloss tags right above/below target words."""
+    if not notes_spec:
+        return
+    full = words(text_sh)
+    boxes = char_boxes(text_sh)
+    for idx, item in enumerate(notes_spec, 1):
+        anchor = item['anchor']
+        note_text = item['text']
+        pos = item.get('pos', 'above')
+        sel = {'text': anchor}
+        if 'occurrence' in item:
+            sel['occurrence'] = item['occurrence']
+        start, count = locate(full, sel, '行间便签锚点')
+        lines = group_lines(boxes[start:start + count])
+        ax, ay, ar, ab = lines[0]
+        # Clean rounded rectangle tag (msoShapeRoundedRectangle = 5)
+        w = max(56.0, min(240.0, len(note_text) * 14.0 + 14.0))
+        h = 20.0
+        x = max(78.0, min(882.0 - w, (ax + ar - w) / 2))
+        y = (ay - h - 1.5) if pos == 'above' else (ab + 1.5)
+        if y < 74.0:
+            y = ab + 1.5
+        elif y + h > 474.0:
+            y = ay - h - 1.5
+        tag = slide.Shapes.AddShape(5, x, y, w, h)
+        tag.Name = f'品读｜行间便签｜{idx}'
+        tag.Fill.Visible = -1
+        tag.Fill.ForeColor.RGB = 0xD6F6FF  # BGR for #FFF6D6 warm light yellow
+        tag.Line.Visible = -1
+        tag.Line.ForeColor.RGB = 0x4CB8E6  # BGR for #E6B84C soft gold border
+        tag.Line.Weight = 0.85
+        set_text_box(tag, note_text, font=DEFINITION_FACE, size=13, line=15, align=2, color=DARK, anchor=3)
+        tag.TextFrame2.MarginLeft = tag.TextFrame2.MarginRight = 5
+        tag.TextFrame2.MarginTop = tag.TextFrame2.MarginBottom = 1
+
+
+def place_inline_capsule(slide, cap_shape, defs_sh, line_index):
+    """Scale native category capsule compactly and place it inline at the right end of the target definition line."""
+    # Find the character index of the last non-whitespace char of paragraph `line_index` (0-based)
+    full = words(defs_sh)
+    paras = full.split('\r')
+    if not (0 <= line_index < len(paras)) or not paras[line_index].strip():
+        return
+    offset = sum(len(p) + 1 for p in paras[:line_index])
+    last_i = offset + len(paras[line_index].rstrip()) - 1
+    g = characters(defs_sh)(*char_span(full, last_i, 1))
+    end_x = g.BoundLeft + g.BoundWidth
+    mid_y = g.BoundTop + g.BoundHeight / 2
+    # Slightly smaller than header "词义解释" (146.7 x 32.6, 20pt) so hierarchy is clear yet balanced
+    cat_len = max((len(words(leaf).strip()) for leaf in walk_text_shapes(cap_shape) if words(leaf).strip()), default=4)
+    cw, ch = max(96.0, cat_len * 20.0 + 26.0), 29.0
+    if end_x + 12.0 + cw <= 842.0:
+        cx, cy = end_x + 12.0, mid_y - ch / 2
+    else:
+        # Never collide with subsequent definition lines (e.g. 古今异义's second line "(今)…"):
+        # try the last line's right end first, otherwise sit cleanly below all text in defs_sh
+        last_p_idx = len(paras) - 1
+        last_off = sum(len(p) + 1 for p in paras[:last_p_idx])
+        g_last = characters(defs_sh)(*char_span(full, last_off + len(paras[last_p_idx].rstrip()) - 1, 1))
+        if last_p_idx != line_index and (g_last.BoundLeft + g_last.BoundWidth + 12.0 + cw <= 842.0):
+            cx, cy = g_last.BoundLeft + g_last.BoundWidth + 12.0, g_last.BoundTop + g_last.BoundHeight / 2 - ch / 2
+        else:
+            cx, cy = defs_sh.Left, max(g.BoundTop + g_last.BoundHeight, ink_box(defs_sh)[3]) + 10.0
+    set_geometry(cap_shape, cx, cy, cw, ch)
+    for leaf in walk_text_shapes(cap_shape):
+        if words(leaf).strip():
+            leaf.TextFrame2.AutoSize = 0
+            leaf.TextFrame2.WordWrap = 0
+            leaf.TextFrame2.VerticalAnchor = 3
+            leaf.TextFrame2.MarginLeft = leaf.TextFrame2.MarginRight = 4
+            leaf.TextFrame2.MarginTop = leaf.TextFrame2.MarginBottom = 0
+            leaf.TextFrame2.TextRange.Font.Size = 17.5
+            leaf.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+            leaf.TextFrame2.TextRange.ParagraphFormat.FirstLineIndent = 0
+            leaf.TextFrame2.TextRange.ParagraphFormat.LeftIndent = 0
+
+
+def overlap(a, b, margin=1):
+    return min(a[2], b[2]) + margin > max(a[0], b[0]) and min(a[3], b[3]) + margin > max(a[1], b[1])
+
+
+def place_theme_tag(slide, material, spec):
+    """Paste one or more native hierarchy tags (item12..item25 on material P9) preserving tier proportions."""
+    if not spec:
+        return
+    if isinstance(spec, list):
+        for idx, item in enumerate(spec):
+            if isinstance(item, str):
+                item = {'text': item}
+            if not item.get('pos') and len(spec) > 1:
+                span_w = 200.0
+                start_x = (960.0 - len(spec) * span_w) / 2 + idx * span_w + 10.0
+                item = {**item, 'pos': [start_x, 76.0]}
+            place_theme_tag(slide, material, item)
+        return
+    if isinstance(spec, str):
+        text, style, pos = spec, 'l1_orange', None
+    else:
+        text = spec['text']
+        style = spec.get('style', 'l1_orange')
+        pos = spec.get('pos')
+    ids = HIERARCHY_TAG.get(style, [8])
+    is_l3 = style in ('l3_orange', 'l3_green', 'l3_blue', 'item23', 'item24', 'item25')
+    is_l2 = style in ('l2_orange', 'l2_green', 'l2_blue', 'item20', 'item21', 'item22')
+    pasted = [clone_preinjected(slide, 'M', 9, sid, fallback_deck=material, fallback_paste=paste) for sid in ids]
+    min_l = min(sh.Left for sh in pasted)
+    min_t = min(sh.Top for sh in pasted)
+    max_r = max(sh.Left + sh.Width for sh in pasted)
+    max_b = max(sh.Top + sh.Height for sh in pasted)
+    orig_w, orig_h = max(1.0, max_r - min_l), max(1.0, max_b - min_t)
+    font_sz = 20 if (is_l2 or is_l3) else 22
+    target_w = max(132.0 if (is_l2 or is_l3) else 176.0, len(text) * (font_sz + 3.0) + (46.0 if (is_l2 or is_l3) else 64.0))
+    target_h = orig_h if is_l3 else (34.0 if is_l2 else 42.0)
+    if isinstance(pos, (list, tuple)) and len(pos) == 2:
+        tx, ty = float(pos[0]), float(pos[1])
+    else:
+        tx, ty = (960.0 - target_w) / 2, 75.0
+    sx, sy = target_w / orig_w, target_h / orig_h
+    for sh in pasted:
+        rl, rt = sh.Left - min_l, sh.Top - min_t
+        set_geometry(sh, tx + rl * sx, ty + rt * sy, sh.Width * sx, sh.Height * sy)
+        sh.Name = f'主题标签｜{text[:8]}'
+        for leaf in walk_text_shapes(sh):
+            if words(leaf).strip():
+                leaf.TextFrame.TextRange.Text = normalize(text)
+                leaf.TextFrame2.WordWrap = 0
+                leaf.TextFrame2.TextRange.Font.Size = font_sz
+                leaf.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+                leaf.TextFrame2.VerticalAnchor = 3
+
+
+def place_sequence_cards(slide, material, spec, default_y=156.0):
+    """Paste item26 (空间顺序·整套 on material P9: ID 19 header pill + ID 23 body card + ID 24 item rows).
+    Supports a single card dict {'title': ..., 'items': [...]} or a list of 1..4 cards side-by-side.
+    """
+    if not spec:
+        return
+    cards = spec if isinstance(spec, list) else [spec]
+    n_cards = len(cards)
+    max_chars = max((max((len(str(it)) for it in c.get('items', [''])), default=4) for c in cards), default=4)
+    card_w = max(148.0, min(240.0 if n_cards >= 3 else 300.0, max_chars * 21.0 + 48.0))
+    gap = 28.0 if n_cards <= 3 else 18.0
+    total_w = n_cards * card_w + (n_cards - 1) * gap
+    start_x = (960.0 - total_w) / 2
+    for idx, c in enumerate(cards):
+        title = c.get('title', '梳理')
+        items = c.get('items', [])
+        cx = float(c['pos'][0]) if isinstance(c.get('pos'), (list, tuple)) else (start_x + idx * (card_w + gap))
+        cy = float(c['pos'][1]) if isinstance(c.get('pos'), (list, tuple)) else default_y
+        # 1. Header pill (ID 19)
+        hdr = clone_preinjected(slide, 'M', 9, 19, fallback_deck=material, fallback_paste=paste)
+        hdr.Name = f'序列卡头｜{idx + 1}'
+        hdr_w = max(card_w, len(title) * 22.0 + 44.0)
+        set_geometry(hdr, cx + (card_w - hdr_w) / 2, cy, hdr_w, 36.0)
+        for leaf in walk_text_shapes(hdr):
+            if words(leaf).strip():
+                leaf.TextFrame.TextRange.Text = normalize(title)
+                leaf.TextFrame2.WordWrap = 0
+                leaf.TextFrame2.TextRange.Font.Size = 20
+                leaf.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+                leaf.TextFrame2.VerticalAnchor = 3
+        # 2. Body rounded container (ID 23)
+        row_h = 34.0
+        body_h = max(84.0, len(items) * row_h + 22.0)
+        body = clone_preinjected(slide, 'M', 9, 23, fallback_deck=material, fallback_paste=paste)
+        body.Name = f'序列卡底｜{idx + 1}'
+        set_geometry(body, cx, cy + 44.0, card_w, body_h)
+        # 3. Row items cloned from ID 24
+        for r_idx, item_txt in enumerate(items):
+            row_sh = clone_preinjected(slide, 'M', 9, 24, fallback_deck=material, fallback_paste=paste)
+            row_sh.Name = f'序列卡项｜{idx + 1}_{r_idx + 1}'
+            set_geometry(row_sh, cx + 8.0, cy + 54.0 + r_idx * row_h, card_w - 16.0, 30.0)
+            row_sh.TextFrame.TextRange.Text = normalize(str(item_txt))
+            row_sh.TextFrame2.WordWrap = -1
+            row_sh.TextFrame2.TextRange.Font.Size = 19 if len(str(item_txt)) <= 10 else 17
+            row_sh.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+            row_sh.TextFrame2.VerticalAnchor = 3
+
+
+def place_callout(slide, material, spec, anchor_rects=None, blocked=None, text_sh=None, frame_rect=None):
+    """Paste a native callout (or list of callouts) from 小古文模板素材.pptx page 1 (item27..item31)
+    preserving native display size and strictly avoiding collision with body text lines, boards, and banner
+    (overlapping the green decorative frame border is allowed so callouts stay close to highlighted text).
+    """
+    if not spec:
+        return
+    obs = list(blocked) if blocked else []
+    if text_sh is not None and not obs:
+        obs = group_lines(char_boxes(text_sh))
+    # Always avoid top-left section banner (x=0..478, y=0..90)
+    obs.append((0.0, 0.0, 480.0, 92.0))
+    if isinstance(spec, list):
+        for item in spec:
+            placed_box = place_callout(slide, material, item, anchor_rects=anchor_rects, blocked=obs, text_sh=text_sh, frame_rect=None)
+            if placed_box:
+                obs.append(placed_box)
+        return None
+    if isinstance(spec, str):
+        text, style, pos, anchor_txt = spec, 'orange_grad', 'near', None
+    else:
+        text = spec['text']
+        style = spec.get('style', 'orange_grad')
+        pos = spec.get('pos', 'near' if (spec.get('anchor') or anchor_rects) else 'top')
+        anchor_txt = spec.get('anchor')
+    cid = CALLOUT_ID.get(style, 15)
+    sh = clone_preinjected(slide, 'M', 1, cid, fallback_deck=material, fallback_paste=paste)
+    sh.Name = f'花字｜{text[:10]}'
+    native_sz = sh.TextFrame2.TextRange.Font.Size  # 54pt on 3D (13,14,17), 40pt on gradient (15,16)
+    sh.TextFrame.TextRange.Text = normalize(text)
+    # Keep native visual weight: never allow tiny shrunk sizes like 19pt; gently scale only for long phrases
+    if native_sz >= 50:
+        sz = 38.0 if len(text) <= 4 else (34.0 if len(text) <= 6 else 30.0)
+    else:
+        sz = 34.0 if len(text) <= 5 else (30.0 if len(text) <= 7 else 27.0)
+    sh.TextFrame2.TextRange.Font.Size = sz
+    sh.TextFrame2.WordWrap = 0
+    sh.Width = max(120, sz * (len(text) + 0.9))
+    l, t, r, b = ink_box(sh)
+    w, h = max(60, r - l), max(26, b - t)
+    ox, oy = l - sh.Left, t - sh.Top
+
+    # Build ordered candidate positions (preferring near target anchor/highlight, never covering body lines or green border)
+    cands = []
+    if anchor_txt and text_sh is not None:
+        full = words(text_sh)
+        boxes = char_boxes(text_sh)
+        sel = anchor_txt if isinstance(anchor_txt, dict) else {'text': anchor_txt}
+        st, cnt = locate(full, sel, '花字锚点')
+        lines = group_lines(boxes[st:st + cnt])
+        if lines:
+            first, last = lines[0], lines[-1]
+            mid_x = max(80, min(880 - w, (first[0] + first[2] - w) / 2))
+            if pos == 'below':
+                cands.extend([
+                    (mid_x, last[3] + 6),
+                    (last[2] + 12, (last[1] + last[3] - h) / 2),
+                    (mid_x, first[1] - h - 6),
+                    (first[0] - w - 12, (first[1] + first[3] - h) / 2),
+                ])
+            else:
+                cands.extend([
+                    (mid_x, first[1] - h - 6),
+                    (last[2] + 12, (last[1] + last[3] - h) / 2),
+                    (mid_x, last[3] + 6),
+                    (first[0] - w - 12, (first[1] + first[3] - h) / 2),
+                    (860 - w, first[1] - h - 6),
+                    (860 - w, last[3] + 6),
+                ])
+            if frame_rect is not None:
+                fl, ft, fw, fh = frame_rect
+                # Clean outside-frame spots aligned to the anchor when inside-frame spot would hit the green border
+                cands.extend([
+                    (mid_x, ft - h - 6),
+                    (mid_x, ft + fh + 10),
+                    (fl + fw - w - 12, ft - h - 6),
+                    (fl + fw - w - 12, ft + fh + 10),
+                ])
+    if anchor_rects:
+        ar = [(rx, ry, rx + rw, ry + rh) for rx, ry, rw, rh in anchor_rects]
+        first, last = ar[0], ar[-1]
+        mid_ax = max(80, min(880 - w, (first[0] + first[2] - w) / 2))
+        cands.extend([
+            (max(80, min(880 - w, first[0])), first[1] - h - 6),
+            (last[2] + 10, (last[1] + last[3] - h) / 2),
+            (max(80, min(880 - w, last[0])), last[3] + 6),
+            (865 - w, first[1] - h - 6),
+            (865 - w, last[3] + 6),
+            (first[0] - w - 10, first[1]),
+        ])
+        if frame_rect is not None:
+            fl, ft, fw, fh = frame_rect
+            cands.extend([
+                (mid_ax, ft - h - 6),
+                (mid_ax, ft + fh + 10),
+                (fl + fw - w - 12, ft - h - 6),
+                (fl + fw - w - 12, ft + fh + 10),
+            ])
+    if isinstance(pos, (list, tuple)) and len(pos) == 2:
+        cands.insert(0, (float(pos[0]) + ox, float(pos[1]) + oy))
+    elif pos == 'right_top':
+        cands.insert(0, (868 - w, 82))
+    elif pos == 'left_top':
+        cands.insert(0, (142, 92))
+    elif pos == 'bottom':
+        cands.insert(0, ((960 - w) / 2, 398))
+    elif pos == 'top':
+        cands.insert(0, ((960 - w) / 2, 94))
+
+    # Safe margin fallbacks: prefer clean below-frame / above-frame cream parchment space
+    if frame_rect is not None:
+        fl, ft, fw, fh = frame_rect
+        cands.extend([
+            ((960 - w) / 2, ft + fh + 10),
+            (fl + fw - w - 12, ft + fh + 10),
+            (fl + 12, ft + fh + 10),
+            (fl + fw - w - 12, ft - h - 6),
+            ((960 - w) / 2, ft - h - 6),
+        ])
+    cands.extend([
+        ((960 - w) / 2, 434),
+        (850 - w, 434),
+        (140, 434),
+        ((960 - w) / 2, 404),
+        (850 - w, 404),
+        (140, 404),
+        (850 - w, 74),
+        ((960 - w) / 2, 74),
+    ])
+
+    chosen = None
+    for cx, cy in cands:
+        bb = (cx, cy, cx + w, cy + h)
+        if 105 <= cx and cx + w <= 855 and 66 <= cy and cy + h <= 486:
+            if not any(overlap(bb, o, 2) for o in obs):
+                chosen = (cx, cy)
+                break
+    if chosen is None:
+        # Pick candidate inside scroll safe area with minimum overlap area against body lines
+        def penalty(pt):
+            cx, cy = pt
+            cx = max(105, min(855 - w, cx))
+            cy = max(68, min(484 - h, cy))
+            bb = (cx, cy, cx + w, cy + h)
+            ov = sum(max(0, min(bb[2], o[2]) - max(bb[0], o[0])) * max(0, min(bb[3], o[3]) - max(bb[1], o[1])) for o in obs)
+            return ov
+        best = min(cands, key=penalty)
+        chosen = (max(105, min(855 - w, best[0])), max(68, min(484 - h, best[1])))
+
+    x, y = chosen
+    sh.Left, sh.Top = x - ox, y - oy
+    return (x, y, x + w, y + h)
+
+
+def place_structure_label(label, text, rects, blocked):
+    """Position the master's native yellow structure callout near the marked passage without covering body text."""
+    label.TextFrame.TextRange.Text = text
+    label.Name = '通读｜结构花字'
+    sz = label.TextFrame2.TextRange.Font.Size
+    label.TextFrame2.WordWrap = 0
+    label.Width = max(label.Width, sz * (len(text) + 0.6))
+    l, t, r, b = ink_box(label)
+    ox, oy = l - label.Left, t - label.Top
+    w, h = r - l, b - t
+    ar = [(x, y, x + ww, y + hh) for x, y, ww, hh in rects]
+    first, last = ar[0], ar[-1]
+    top, bottom = first[1], last[3]
+    left, right = min(v[0] for v in ar), max(v[2] for v in ar)
+    poses = [
+        (first[0], top - h - 6),
+        (right - w, top - h - 6),
+        (last[2] + 12, (last[1] + last[3] - h) / 2),
+        (left, bottom + 6),
+        (right - w, bottom + 6),
+        (first[0] - w - 10, first[1]),
+    ]
+    xs = [left, right - w, (left + right - w) / 2, last[2] + 12, first[0] - w - 10]
+    ys = [top - h - 6, bottom + 6, (last[1] + last[3] - h) / 2]
+    candidates = poses + sorted(((x, y) for x in xs for y in ys),
+                                key=lambda p: min(math.hypot(p[0] - x, p[1] - y) for x, y in poses))
+    # Never cover body text lines; slight frame-edge overlap is allowed.
+    for x, y in candidates:
+        bb = (x, y, x + w, y + h)
+        if x < 62 or y < 70 or x + w > 898 or y + h > 482:
+            continue
+        if any(overlap(bb, o, 1) for o in blocked):
+            continue
+        label.Left, label.Top = x - ox, y - oy
+        return
+    # Fallback: place near bottom right of selection inside canvas
+    label.Left = max(65, min(895 - w, left)) - ox
+    label.Top = max(72, min(480 - h, bottom + 4)) - oy
+
+
+def place_title_note(slide, material, spec, default_pos=(568.0, 86.0)):
+    """Paste item06 (题目备注标签 on material P5: IDs 15 shadow, 6 card, 7 text)."""
+    if not spec:
+        return
+    text = spec if isinstance(spec, str) else spec.get('text', '')
+    pos = None if isinstance(spec, str) else spec.get('pos')
+    tx, ty = (float(pos[0]), float(pos[1])) if isinstance(pos, (list, tuple)) and len(pos) == 2 else default_pos
+    shadow = clone_preinjected(slide, 'M', 5, 15, fallback_deck=material, fallback_paste=paste)
+    card = clone_preinjected(slide, 'M', 5, 6, fallback_deck=material, fallback_paste=paste)
+    tb = clone_preinjected(slide, 'M', 5, 7, fallback_deck=material, fallback_paste=paste)
+    shadow.Name, card.Name, tb.Name = '备注标签｜阴影', '备注标签｜底板', '备注标签｜正文'
+    w = max(220.0, min(360.0, len(text) * 18.5 + 36.0))
+    lines_est = max(1, math.ceil(len(text) / max(1, int((w - 28.0) / 18.5))))
+    h = max(46.0, lines_est * 26.0 + 18.0)
+    tx = min(tx, 900.0 - w)
+    set_geometry(shadow, tx + 4.5, ty + 3.0, w, h)
+    set_geometry(card, tx, ty, w, h)
+    set_geometry(tb, tx + 14.0, ty + 6.0, w - 28.0, h - 12.0)
+    set_text_box(tb, text, font=DEFINITION_FACE, size=18, line=24, align=2 if lines_est == 1 else 1, color=DARK, anchor=3)
+
+
+def place_translation_tag(slide, material, spec, default_rect=(148.0, 98.0, 336.0, 46.0), name='研读｜句译框', anchor_rects=None):
+    """Paste item11 (句子释义标签 on material P8: ID 8) with clean breathing padding, anchored near the highlighted text when possible."""
+    if not spec:
+        return
+    text = spec if isinstance(spec, str) else spec.get('text', '')
+    pos = None if isinstance(spec, str) else spec.get('pos')
+    dx, dy, dw, dh = default_rect
+    sz = 18.5 if len(text) <= 24 else (17 if len(text) <= 40 else 15.5)
+    chars_per_line = max(12, int((dw - 40.0) / (sz + 0.5)))
+    lines_est = max(1, math.ceil(len(text) / chars_per_line))
+    # Auto-widen slightly if 1-2 extra chars wrap awkwardly onto a sparse second line
+    if lines_est == 2 and len(text) <= chars_per_line + 4 and dw < 620.0:
+        dw = min(640.0, dw + (len(text) - chars_per_line + 2) * (sz + 1.0))
+        dx = (960.0 - dw) / 2
+        chars_per_line = max(12, int((dw - 40.0) / (sz + 0.5)))
+        lines_est = max(1, math.ceil(len(text) / chars_per_line))
+    h = max(dh, lines_est * (sz * 1.48) + 22.0)
+
+    if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        dx, dy = float(pos[0]), float(pos[1])
+        if len(pos) >= 4:
+            dw, h = float(pos[2]), float(pos[3])
+    elif anchor_rects:
+        # Tuck closely below the highlighted original line (hugging the original text, inside safe scroll height)
+        last_r = anchor_rects[-1]
+        cand_y = last_r[1] + last_r[3] + 10.0
+        if cand_y + h <= 468.0:
+            dy = cand_y
+
+    tb = clone_preinjected(slide, 'M', 8, 8, fallback_deck=material, fallback_paste=paste)
+    tb.Name = name
+    set_geometry(tb, dx, dy, dw, h)
+    for leaf in walk_text_shapes(tb):
+        if words(leaf).strip():
+            set_text_box(leaf, text, font=DEFINITION_FACE, size=sz, line=round(sz * 1.42, 1),
+                         align=2 if lines_est == 1 else 1, color=DARK, anchor=3)
+            leaf.TextFrame2.MarginLeft = leaf.TextFrame2.MarginRight = 18
+            leaf.TextFrame2.MarginTop = leaf.TextFrame2.MarginBottom = 8
+            break
+
+
+def place_syntax_card(slide, material, spec, box=(240.0, 146.0, 480.0, 260.0)):
+    """Clone item08 (句式讲解板 on material P6: IDs 8, 12, 13) into an arbitrary target box (for wide/board slides)."""
+    x, y, w, h = box
+    proto8 = find_preinjected(slide, 'M', 6, 8)
+    source = material.Slides.Item(6) if (proto8 is None and material is not None) else None
+    bx, by, bw, bh = geometry(proto8 if proto8 is not None else by_id(source, 8))
+    scale = min(w / bw, h / bh)
+    X, Y = x + (w - bw * scale) / 2, y + (h - bh * scale) / 2
+    label_txt = spec.get('label', '句式讲解')
+    body_txt = spec.get('body') or spec.get('text', '')
+    for id_, nm in zip((8, 12, 13), ('板子｜句式底板', '板子｜句式正文', '板子｜句式标签')):
+        proto = find_preinjected(slide, 'M', 6, id_)
+        old = proto if proto is not None else by_id(source, id_)
+        l, t, a, b_h = geometry(old)
+        new = clone_preinjected(slide, 'M', 6, id_, fallback_deck=material, fallback_paste=paste)
+        new.Name = nm
+        set_geometry(new, X + (l - bx) * scale, Y + (t - by) * scale, a * scale, b_h * scale)
+        if id_ == 12:
+            set_text_box(new, body_txt, font=DEFINITION_FACE, size=22, line=32, align=1, color=DARK, anchor=1)
+        elif id_ == 13:
+            lbl = new.GroupItems.Item(2)
+            bx2, by2, bw2, bh2 = geometry(new.GroupItems.Item(1))
+            pill_w = max(bw2, len(label_txt) * 20.0 + 28.0)
+            set_geometry(new.GroupItems.Item(1), bx2, by2, pill_w, bh2)
+            set_geometry(lbl, bx2 + 4, by2, pill_w - 8, bh2)
+            set_text_box(lbl, label_txt, font=DEFINITION_FACE, size=18, line=22, align=2, color=DARK, anchor=3)
+            lbl.TextFrame2.WordWrap = 0
+
+
+_BOTTOM_BOARD_KINDS = {
+    'character', 'definitions', 'blue_dashed', 'moral', 'idiom', 'allusion',
+    'syntax', 'reading_task', 'question_bar', 'sequence_card', 'focus_note',
+}
+
+_BOTTOM_BOARD_HEIGHT = {
+    'character': 74.0,
+    'question_bar': 62.0,
+    'focus_note': 86.0,
+    'moral': 116.0,
+    'definitions': 118.0,
+    'blue_dashed': 118.0,
+    'idiom': 122.0,
+    'reading_task': 130.0,
+    'allusion': 152.0,
+    'syntax': 152.0,
+    'pin_moral': 154.0,
+    'sequence_card': 146.0,
+    'title_note': 54.0,
+    'sentence_gloss': 52.0,
+}
+
+
+def _detect_bottom_board(spec):
+    """Detect whether this slide actually displays a bottom board (never triggered by bare reserve_bottom without a board).
+    Returns (has_bottom_board: bool, btype: str | None, board_h: float).
+    """
+    if spec.get('focus_note'):
+        return True, 'focus_note', _BOTTOM_BOARD_HEIGHT['focus_note']
+    if spec.get('sequence_cards'):
+        cards = spec['sequence_cards']
+        cards = cards if isinstance(cards, list) else [cards]
+        max_items = max((len(c.get('items', [])) for c in cards if isinstance(c, dict)), default=3)
+        seq_h = 44.0 + max(84.0, max_items * 34.0 + 22.0)
+        return True, 'sequence_card', min(168.0, seq_h)
+    b = spec.get('board')
+    if b:
+        raw_bkind = (b.get('kind', 'character') if isinstance(b, dict) else 'character')
+        btype = BOARD_KIND_MAP.get(raw_bkind, raw_bkind)
+        if btype in _BOTTOM_BOARD_KINDS or (btype == 'pin_moral' and isinstance(b, dict) and b.get('pos') == 'bottom'):
+            return True, btype, _BOTTOM_BOARD_HEIGHT.get(btype, 110.0)
+    return False, None, 0.0
+
+
+def _center_framed_scroll(bh, max_frame_h, bottom_board_h=0.0):
+    """Optically center a green-framed passage inside scroll [66, 504] (height 438pt).
+    - Without a bottom board: centers the green frame at 44:56 (gently above geometric center, never cramped at top).
+    - With a bottom board: centers the combined (green frame + gap + bottom board) pair at 45:55 so neither
+      the frame nor the bottom board looks slammed to an edge or leaves a lopsided void.
+    Returns (bh, bt, board_y).
+    """
+    scroll_top, scroll_bot = 66.0, 504.0
+    scroll_h = scroll_bot - scroll_top
+    if bottom_board_h > 0.0:
+        gap = 18.0 if bottom_board_h <= 100.0 else 16.0
+        max_allowed_bh = min(max_frame_h, scroll_h - bottom_board_h - gap - 36.0)
+        bh = min(bh, max(180.0, max_allowed_bh))
+        total_h = bh + gap + bottom_board_h
+        slack = max(0.0, scroll_h - total_h)
+        bt = max(84.0, scroll_top + slack * 0.45)
+        board_y = bt + bh + gap
+        if board_y + bottom_board_h > 496.0:
+            shift = (board_y + bottom_board_h) - 496.0
+            bt = max(78.0, bt - shift)
+            board_y = bt + bh + gap
+        return bh, bt, board_y
+    bt = max(84.0, scroll_top + (scroll_h - bh) * 0.44)
+    return bh, bt, None
+
+
+def place_board(slide, material, b, layout='bottom', bottom_y=None):
+    """Unified dispatcher for all 11 template boards (item01..item11) + item26 sequence cards.
+    layout: 'bottom' (under fulltext/table) or 'center' (main focal point on slide).
+    """
+    if not b:
+        return
+    if isinstance(b, list):
+        # Multiple boards (e.g. stacked character cards on a summary/comparison slide)
+        n = len(b)
+        start_y = 138.0 if n >= 3 else (158.0 if n == 2 else 195.0)
+        step_y = 104.0 if n >= 3 else 124.0
+        for idx, item in enumerate(b):
+            item_copy = dict(item)
+            item_copy.setdefault('_stack_rect', (180.0, start_y + idx * step_y, 600.0, 82.0))
+            place_board(slide, material, item_copy, layout='center')
+        return
+
+    raw_kind = b.get('kind', 'character')
+    btype = BOARD_KIND_MAP.get(raw_kind, raw_kind)
+    is_bottom = (layout == 'bottom')
+
+    def _by(default_y, nh):
+        if is_bottom and bottom_y is not None:
+            return min(496.0 - nh, max(310.0, float(bottom_y)))
+        return default_y
+
+    if btype == 'character':
+        # item01 = P3 ID 7 (人物板)
+        card = clone_preinjected(slide, 'M', 3, 7, fallback_deck=material, fallback_paste=paste)
+        parts = list(card.Ungroup()) if card.Type == 6 else [card]
+        border = next((p for p in parts if not (p.HasTextFrame and words(p).strip())), parts[0])
+        pill = next((p for p in parts if p.HasTextFrame and words(p).strip()), None)
+        if '_stack_rect' in b:
+            cx, cy, nw, nh = b['_stack_rect']
+        elif is_bottom:
+            cx, nw, nh = 200.0, 560.0, 74.0
+            cy = _by(366.0, nh)
+        else:
+            cx, cy, nw, nh = 170.0, 204.0, 620.0, 118.0
+        border.Name = '板子｜人物底板'
+        set_geometry(border, cx, cy, nw, nh)
+        name_txt = b.get('name', '')
+        pill_w = max(104.0, len(name_txt) * 20.0 + 34.0)
+        if pill is not None:
+            pill.Name = '板子｜人物胶囊'
+            pill.TextFrame.TextRange.Text = normalize(name_txt)
+            set_geometry(pill, cx + 22.0, cy + (nh - 36.0) / 2, pill_w, 36.0)
+            pill.TextFrame2.WordWrap = 0
+            pill.TextFrame2.TextRange.Font.Size = 20
+            pill.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+            pill.TextFrame2.VerticalAnchor = 3
+        if b.get('text'):
+            tb = slide.Shapes.AddTextbox(1, cx + pill_w + 38.0, cy + 8.0, nw - pill_w - 56.0, nh - 16.0)
+            tb.Name = '板子｜人物评价'
+            eval_txt = b['text']
+            tsz = 23 if len(eval_txt) <= 16 else (20 if len(eval_txt) <= 30 else 18)
+            set_text_box(tb, eval_txt, font=DEFINITION_FACE, size=tsz, line=round(tsz * 1.35, 1), align=1, color=RED, anchor=3)
+
+    elif btype in ('definitions', 'blue_dashed'):
+        # item02 = P3 ID 16 (道理板·蓝色虚线 / 品读释义小板)
+        raw_card = clone_preinjected(slide, 'M', 3, 16, fallback_deck=material, fallback_paste=paste)
+        if raw_card.Type == 6:
+            parts = list(raw_card.Ungroup())
+            card = parts[0]
+            for extra in parts[1:]:
+                extra.Delete()
+        else:
+            card = raw_card
+        card.Name = '板子｜蓝虚线板'
+        if is_bottom:
+            cx, nw, nh = 108.0, 744.0, 118.0
+            cy = _by(356.0, nh)
+        else:
+            cx, cy, nw, nh = 136.0, 174.0, 688.0, 196.0
+        set_geometry(card, cx, cy, nw, nh)
+        if b.get('items'):
+            items = b['items']
+            norm_items = [d if d.rstrip('”’」』）').endswith(('。', '？', '！')) else d + '。' for d in items]
+            body_str = '\r'.join(norm_items)
+            indent_val, font_face = 0, DEFINITION_FACE
+        else:
+            body_str = b.get('text', '')
+            indent_val = 42 if len(body_str) > 24 else 0
+            font_face = DEFINITION_FACE
+        for dsz in (22, 20, 18.5, 17, 15.5, 14):
+            set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=1, indent=indent_val, anchor=3)
+            card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
+            card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
+            if not body_str or (ink_box(card)[3] - ink_box(card)[1] <= nh - 16):
+                break
+
+    elif btype == 'question_bar':
+        # item03 = P4 ID 15 (提问横条)
+        q = clone_preinjected(slide, 'M', 4, 15, fallback_deck=material, fallback_paste=paste)
+        q.Name = '板子｜提问横条'
+        set_group_text(q, b.get('question') or b.get('text', ''))
+        cy = _by(378.0, 62.0) if is_bottom else 228.0
+        set_geometry(q, 130.0, cy, 700.0, 62.0)
+
+    elif btype == 'reading_task':
+        # item04 = P4 ID 14 (朗读任务板 / 思考板)
+        q = clone_preinjected(slide, 'M', 4, 14, fallback_deck=material, fallback_paste=paste)
+        q.Name = '板子｜朗读任务板'
+        default_lbl = '读一读：' if raw_kind in ('item04', 'reading_task') else '想一想：'
+        q_label = b.get('prompt_title') or b.get('title') or default_lbl
+        q_text = normalize(b.get('question') or b.get('text', ''))
+        if is_bottom:
+            qh = 130.0
+            qy = _by(348.0, qh)
+        else:
+            qy, qh = 174.0, 185.0
+        set_geometry(q, 130.0, qy, 700.0, qh)
+        text_items = [sh for sh in walk_text_shapes(q) if words(sh).strip()]
+        if len(text_items) >= 2:
+            text_items[0].TextFrame.TextRange.Text = q_label
+            text_items[0].TextFrame2.WordWrap = 0
+            set_geometry(text_items[0], 176.0, qy + (16.0 if is_bottom else 28.0), 220.0, 36.0)
+            text_items[0].TextFrame2.TextRange.Font.Size = 22 if is_bottom else 24
+            qsz = (20 if is_bottom else 24) if len(q_text) <= 22 else (18 if is_bottom else 22)
+            set_geometry(text_items[1], 176.0, qy + (54.0 if is_bottom else 72.0), 604.0, qh - (62.0 if is_bottom else 84.0))
+            set_text_box(text_items[1], q_text, font=BODY, size=qsz, line=round(qsz * 1.42, 1), align=1, indent=0, color=DARK, anchor=1)
+        else:
+            set_group_text(q, f'{q_label}\r{q_text}')
+
+    elif btype == 'moral':
+        # item05 = P4 IDs 17 (polygon) + 4 (text with 道理：)
+        bg = clone_preinjected(slide, 'M', 4, 17, fallback_deck=material, fallback_paste=paste)
+        bg.Name = '板子｜道理底板'
+        tb = clone_preinjected(slide, 'M', 4, 4, fallback_deck=material, fallback_paste=paste)
+        tb.Name = '板子｜道理正文'
+        if is_bottom:
+            bx, bw, bh = 120.0, 720.0, 116.0
+            by = _by(358.0, bh)
+        else:
+            bx, by, bw, bh = 136.0, 174.0, 688.0, 190.0
+        set_geometry(bg, bx, by, bw, bh)
+        set_geometry(tb, bx + 28.0, by + 12.0, bw - 56.0, bh - 22.0)
+        label_txt = b.get('label', '道理：')
+        msz = 20 if is_bottom else 23
+        set_text_box(tb, f'{label_txt}\r{b.get("text", "")}', font=BODY, size=msz, line=round(msz * 1.45, 1), align=1, indent=msz * 2, anchor=3)
+        p1 = tb.TextFrame2.TextRange.Paragraphs.Item(1)
+        p1.ParagraphFormat.FirstLineIndent = 0
+        p1.Font.Fill.ForeColor.RGB = RED
+
+    elif btype == 'title_note':
+        # item06 = P5 IDs 15, 6, 7 (题目备注标签)
+        place_title_note(slide, material, b, default_pos=(310.0, _by(382.0, 54.0)) if is_bottom else (310.0, 226.0))
+
+    elif btype == 'idiom':
+        # item07 = P5 IDs 11 (orange dashed rounded rect) + 19 (text)
+        card = clone_preinjected(slide, 'M', 5, 11, fallback_deck=material, fallback_paste=paste)
+        tb = clone_preinjected(slide, 'M', 5, 19, fallback_deck=material, fallback_paste=paste)
+        card.Name, tb.Name = '板子｜成语底板', '板子｜成语正文'
+        if is_bottom:
+            bx, bw, bh = 116.0, 728.0, 122.0
+            by = _by(354.0, bh)
+        else:
+            bx, by, bw, bh = 120.0, 172.0, 720.0, 206.0
+        set_geometry(card, bx, by, bw, bh)
+        set_geometry(tb, bx + 28.0, by + 14.0, bw - 56.0, bh - 28.0)
+        lines = []
+        if b.get('title'):
+            lines.append(b['title'])
+        if b.get('items'):
+            lines.extend(b['items'])
+        elif b.get('text'):
+            lines.append(b['text'])
+        body_str = '\r'.join(lines)
+        for isz in (24, 22, 20, 18):
+            set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, color=DARK, anchor=3)
+            if ink_box(tb)[3] - ink_box(tb)[1] <= bh - 24:
+                break
+        if b.get('title'):
+            p1 = tb.TextFrame2.TextRange.Paragraphs.Item(1)
+            p1.Font.Fill.ForeColor.RGB = RED
+            p1.Font.Bold = -1
+
+    elif btype == 'syntax':
+        # item08 = P6 IDs 8, 12, 13 (句式讲解板)
+        target = (220.0, _by(338.0, 152.0), 520.0, 152.0) if is_bottom else (230.0, 146.0, 500.0, 270.0)
+        place_syntax_card(slide, material, b, box=target)
+
+    elif btype == 'allusion':
+        # item09 = P7 IDs 4 (rounded card) + 5 (group with ID 8 title, ID 7 典故, ID 6 寓意)
+        bg = clone_preinjected(slide, 'M', 7, 4, fallback_deck=material, fallback_paste=paste)
+        grp = clone_preinjected(slide, 'M', 7, 5, fallback_deck=material, fallback_paste=paste)
+        bg.Name = '板子｜典故底板'
+        if is_bottom:
+            bx, bw, bh = 120.0, 720.0, 152.0
+            by = _by(336.0, bh)
+        else:
+            bx, by, bw, bh = 129.0, 156.0, 702.0, 236.0
+        set_geometry(bg, bx, by, bw, bh)
+        parts = list(grp.Ungroup()) if grp.Type == 6 else [grp]
+        # Native children order in Group 4: [寓意 (id=6), 典故 (id=7), 标题 (id=8)]
+        title_txt = b.get('title', '')
+        story_txt = b.get('allusion') or b.get('story', '')
+        if story_txt and not story_txt.startswith('典故：'):
+            story_txt = f'典故：{story_txt}'
+        moral_txt = b.get('meaning') or b.get('moral') or b.get('text', '')
+        if moral_txt and not moral_txt.startswith('寓意：'):
+            moral_txt = f'寓意：{moral_txt}'
+        if len(parts) >= 3:
+            moral_sh, story_sh, title_sh = parts[0], parts[1], parts[2]
+            title_sh.Name, story_sh.Name, moral_sh.Name = '板子｜典故标题', '板子｜典故内容', '板子｜寓意内容'
+            tsz = 26 if is_bottom else 30
+            bsz = 19 if is_bottom else 23
+            set_geometry(title_sh, bx + 40.0, by + 12.0, bw - 80.0, 38.0)
+            set_text_box(title_sh, title_txt, font=BODY, size=tsz, line=round(tsz * 1.25, 1), align=2, color=RED, anchor=3, bold=-1)
+            set_geometry(story_sh, bx + 32.0, by + (52.0 if is_bottom else 64.0), bw - 64.0, 44.0 if is_bottom else 72.0)
+            set_text_box(story_sh, story_txt, font=BODY, size=bsz, line=round(bsz * 1.38, 1), align=1, color=DARK, anchor=1)
+            set_geometry(moral_sh, bx + 32.0, by + (98.0 if is_bottom else 142.0), bw - 64.0, 46.0 if is_bottom else 80.0)
+            set_text_box(moral_sh, moral_txt, font=BODY, size=bsz, line=round(bsz * 1.38, 1), align=1, color=DARK, anchor=1)
+
+    elif btype == 'pin_moral':
+        # item10 = P8 ID 17 (thumbtack + shadow + light-green paper + text)
+        # Preserve native un-squashed proportions and bound text strictly inside paper!
+        raw_grp = clone_preinjected(slide, 'M', 8, 17, fallback_deck=material, fallback_paste=paste)
+        outer_parts = list(raw_grp.Ungroup()) if raw_grp.Type == 6 else [raw_grp]
+        paper_grp = next((p for p in outer_parts if p.Type == 6), outer_parts[0])
+        txt_sh = next((p for p in outer_parts if p.HasTextFrame), None)
+        px = 156.0
+        if is_bottom or b.get('pos') == 'bottom':
+            pw, ph = 648.0, 154.0
+            py = _by(342.0, ph)
+            inner_x, inner_y, inner_w, inner_h = px + 42.0, py + 24.0, pw - 70.0, ph - 36.0
+            sz_choices = (20, 18.5, 17, 15.5)
+        else:
+            py, pw, ph = 176.0, 648.0, 198.0
+            inner_x, inner_y, inner_w, inner_h = px + 44.0, py + 34.0, pw - 74.0, ph - 50.0
+            sz_choices = (23, 22, 20, 18.5, 17)
+        paper_grp.Name = '板子｜图钉纸片'
+        set_geometry(paper_grp, px, py, pw, ph)
+        if txt_sh is None:
+            txt_sh = slide.Shapes.AddTextbox(1, inner_x, inner_y, inner_w, inner_h)
+        txt_sh.Name = '板子｜图钉道理正文'
+        set_geometry(txt_sh, inner_x, inner_y, inner_w, inner_h)
+        label_txt = b.get('label', '道理：')
+        body_txt = b.get('text', '')
+        full_pin = f'{label_txt}\r{body_txt}' if label_txt else body_txt
+        for psz in sz_choices:
+            set_text_box(txt_sh, full_pin, font=BODY, size=psz, line=round(psz * 1.40, 1), align=1, indent=psz * 2, color=DARK, anchor=1)
+            if label_txt:
+                p1 = txt_sh.TextFrame2.TextRange.Paragraphs.Item(1)
+                p1.ParagraphFormat.FirstLineIndent = 0
+                p1.Font.Name = p1.Font.NameFarEast = BODY
+                p1.Font.Size = psz + 1
+                p1.Font.Fill.ForeColor.RGB = RED  # Matches new 2026-12-04 template item10 native text style
+            if ink_box(txt_sh)[3] - ink_box(txt_sh)[1] <= inner_h:
+                break
+
+    elif btype == 'focus_note':
+        # item36 = P5 ID 10 (非翻译解释板／点题板): keep top-left icon original aspect ratio, resize frames + text
+        raw_grp = clone_preinjected(slide, 'M', 5, 10, fallback_deck=material, fallback_paste=paste)
+        outer = list(raw_grp.Ungroup()) if raw_grp.Type == 6 else [raw_grp]
+        bg_grp = next((p for p in outer if p.Type == 6), outer[0])
+        txt_sh = next((p for p in outer if p.HasTextFrame), None)
+        bg_parts = list(bg_grp.Ungroup()) if bg_grp.Type == 6 else [bg_grp]
+        card_grp = next((p for p in bg_parts if p.Type == 6), bg_parts[0])
+        icon_pic = next((p for p in bg_parts if p.Type != 6), None)
+        if is_bottom:
+            bx, bw, bh = 136.0, 688.0, 86.0
+            by = _by(366.0, bh)
+        else:
+            bx, by, bw, bh = 156.0, 212.0, 648.0, 102.0
+        card_grp.Name = '板子｜点题底板'
+        set_geometry(card_grp, bx + 16.0, by + 12.0, bw - 16.0, bh - 12.0)
+        if icon_pic is not None:
+            icon_pic.Name = '板子｜点题图标'
+            iw, ih = icon_pic.Width, icon_pic.Height
+            set_geometry(icon_pic, bx, by, iw, ih)
+        if txt_sh is None:
+            txt_sh = slide.Shapes.AddTextbox(1, bx + 76.0, by + 18.0, bw - 96.0, bh - 24.0)
+        txt_sh.Name = '板子｜点题正文'
+        set_geometry(txt_sh, bx + 76.0, by + 18.0, bw - 96.0, bh - 24.0)
+        body_txt = b.get('text', '')
+        for fsz in (22, 20, 18.5, 17):
+            set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                         align=2 if len(body_txt) <= 22 else 1, indent=0, color=DARK, anchor=3)
+            if ink_box(txt_sh)[3] - ink_box(txt_sh)[1] <= bh - 24.0:
+                break
+
+    elif btype == 'reading_frame':
+        # item37 = P6 ID 16 (全文通读·虚线框)
+        rect = b.get('box') or (120.0, 140.0, 720.0, 220.0)
+        fr = clone_preinjected(slide, 'M', 6, 16, fallback_deck=material, fallback_paste=paste)
+        fr.Name = '板子｜通读虚线框'
+        set_geometry(fr, *[float(v) for v in rect])
+
+    elif btype == 'sentence_gloss':
+        # item11 = P8 ID 8 (句子释义标签)
+        rect = (210.0, _by(382.0, 46.0), 540.0, 46.0) if is_bottom else (210.0, 224.0, 540.0, 52.0)
+        place_translation_tag(slide, material, b, default_rect=rect, name='板子｜句子释义')
+
+    elif btype == 'sequence_card':
+        # item26 = P9 IDs 19, 23, 24..26 (空间顺序·整套)
+        cards = b.get('cards') or [b]
+        place_sequence_cards(slide, material, cards, default_y=_by(338.0, 146.0) if is_bottom else 160.0)
+
+
+def place_native_table(slide, spec, box=(136.0, 146.0, 688.0, 256.0)):
+    """Create a 100% native editable PowerPoint table styled cleanly for classical Chinese lessons."""
+    if not spec:
+        return None
+    headers = spec.get('headers') or []
+    rows = spec.get('rows') or []
+    all_rows = ([headers] if headers else []) + rows
+    require(all_rows and all_rows[0], 'table 需要非空 rows')
+    n_rows = len(all_rows)
+    n_cols = max(len(r) for r in all_rows)
+    tx, ty, tw, th = box
+    if isinstance(spec.get('box'), (list, tuple)) and len(spec['box']) == 4:
+        tx, ty, tw, th = [float(v) for v in spec['box']]
+
+    tbl_sh = slide.Shapes.AddTable(n_rows, n_cols, tx, ty, tw, th)
+    tbl_sh.Name = '课件｜原生表格'
+    tbl = tbl_sh.Table
+
+    # Proportional column widths (with sensible minimum width so short 2-char columns stay neat)
+    col_weights = []
+    for c in range(n_cols):
+        max_len = max((len(str(r[c])) if c < len(r) else 2) for r in all_rows)
+        col_weights.append(max(3.5, min(26.0, float(max_len) + 1.5)))
+    total_wt = sum(col_weights)
+    for c in range(n_cols):
+        tbl.Columns.Item(c + 1).Width = tw * (col_weights[c] / total_wt)
+
+    # Choose uniform comfortable font size based on row count & cell text density
+    max_cell_chars = max(len(str(cell)) for r in all_rows for cell in r)
+    if n_rows >= 6 or max_cell_chars > 36:
+        cell_sz = 18
+    elif n_rows == 5 or max_cell_chars > 24:
+        cell_sz = 20
+    else:
+        cell_sz = 22
+
+    hl_rows = spec.get('highlight_rows') or ([spec['highlight_row']] if spec.get('highlight_row') else [])
+    hl_set = set(hl_rows)  # 1-based data row indices (excluding header if headers is provided)
+
+    BORDER_RGB = 0x9CB5D5   # BGR for #D5B59C warm classical border
+    HEADER_BG = 0xC8E2F5    # BGR for #F5E2C8 warm sand header
+    ROW_EVEN_BG = 0xF8FDFF  # BGR for #FFFDF8 warm ivory
+    ROW_ODD_BG = 0xEAF5FB   # BGR for #FBF5EA soft parchment
+    HL_BG = 0xB8E4FF        # BGR for #FFE4B8 warm active highlight
+
+    row_h = max(36.0, min(68.0, th / n_rows))
+    for r_idx, row_vals in enumerate(all_rows, 1):
+        tbl.Rows.Item(r_idx).Height = row_h
+        is_hdr = bool(headers and r_idx == 1)
+        data_idx = (r_idx - 1) if headers else r_idx
+        is_hl = (not is_hdr) and (data_idx in hl_set)
+        for c_idx in range(1, n_cols + 1):
+            val = str(row_vals[c_idx - 1]) if c_idx - 1 < len(row_vals) else ''
+            cell = tbl.Cell(r_idx, c_idx)
+            sh = cell.Shape
+            sh.Fill.Visible = -1
+            if is_hdr:
+                sh.Fill.ForeColor.RGB = HEADER_BG
+            elif is_hl:
+                sh.Fill.ForeColor.RGB = HL_BG
+            else:
+                sh.Fill.ForeColor.RGB = ROW_EVEN_BG if data_idx % 2 == 1 else ROW_ODD_BG
+            for b_dir in (1, 2, 3, 4):
+                try:
+                    bd = cell.Borders.Item(b_dir)
+                    bd.Visible = -1
+                    bd.ForeColor.RGB = BORDER_RGB
+                    bd.Weight = 1.25
+                except Exception:
+                    pass
+            is_short_col = (col_weights[c_idx - 1] <= 7.5) or is_hdr
+            set_text_box(
+                sh,
+                val,
+                font='江城圆体 600W' if is_hdr else BODY,
+                size=cell_sz,
+                line=round(cell_sz * 1.32, 1),
+                align=2 if is_short_col else 1,
+                indent=0,
+                color=RED if (is_hl and c_idx == 1) else DARK,
+                anchor=3,
+                bold=-1 if is_hdr else 0,
+            )
+            sh.TextFrame2.MarginLeft = sh.TextFrame2.MarginRight = 10
+            sh.TextFrame2.MarginTop = sh.TextFrame2.MarginBottom = 5
+    return tbl_sh
+
+
+# Exact visual ink right-edge ratios (xMax / advanceWidth) measured from LXGWWenKaiGB-Regular.ttf
+_INK_RIGHT_RATIO = {
+    '》': 0.48, '）': 0.30, '。': 0.36, '，': 0.25, '、': 0.36,
+    '；': 0.32, '：': 0.32, '！': 0.30, '？': 0.50, '”': 0.85,
+    '’': 0.85, '」': 0.50, '』': 0.50,
+}
+
+
+def _visual_ink_right(sh):
+    """Measure the true visual right edge of visible ink in sh (compensating for trailing CJK punct whitespace like '》')."""
+    txt = words(sh)
+    if not txt or not txt.strip():
+        tr = sh.TextFrame2.TextRange
+        return tr.BoundLeft + tr.BoundWidth
+    boxes = char_boxes(sh)
+    # char_boxes already tightens LEFT_PUNCT/MID_PUNCT; refine with exact TTF ink ratios for rightmost glyph
+    char = characters(sh)
+    max_r = None
+    # Check rightmost non-whitespace char of each line (via char_boxes) or full scan for short citation
+    if len(txt) <= 32:
+        for i, c in enumerate(txt):
+            if c in ('\r', '\n', ' ', '\u3000'):
+                continue
+            g = char(*char_span(txt, i, 1))
+            ratio = _INK_RIGHT_RATIO.get(c, 0.96)
+            r = g.BoundLeft + g.BoundWidth * ratio
+            if max_r is None or r > max_r:
+                max_r = r
+        if max_r is not None:
+            return max_r
+    # For longer body text, pick the rightmost box from cached char_boxes and refine that character's exact ratio
+    best_idx, best_x1 = None, None
+    for i, b in enumerate(boxes):
+        if b is not None and (best_x1 is None or b[2] > best_x1):
+            best_idx, best_x1 = i, b[2]
+    if best_idx is not None:
+        c = txt[best_idx]
+        g = char(*char_span(txt, best_idx, 1))
+        return g.BoundLeft + g.BoundWidth * _INK_RIGHT_RATIO.get(c, 0.96)
+    tr = sh.TextFrame2.TextRange
+    return tr.BoundLeft + tr.BoundWidth
+
+
+def align_citation(cite_sh, body_sh, box_left, box_width):
+    """Visually right-align '——选自《……》' to the body text's visible right ink edge (compensating for '》' trailing air)."""
+    mark = cite_sh.TextFrame2.TextRange
+    body_ink_r = _visual_ink_right(body_sh)
+    cite_ink_r = _visual_ink_right(cite_sh)
+    cite_ink_w = cite_ink_r - mark.BoundLeft
+    box_right = box_left + box_width
+    # Snap to body's actual visible right ink edge when body is wide enough; short 1-line passages align to box right edge
+    if body_ink_r >= box_left + box_width * 0.55 and (body_ink_r - cite_ink_w) >= box_left + 12.0:
+        target_right = min(body_ink_r, box_right)
+    else:
+        target_right = box_right
+    shift = target_right - cite_ink_r
+    # Hard clamp: citation ink left edge must never protrude past the frame's left text margin
+    if mark.BoundLeft + shift < box_left:
+        shift = box_left - mark.BoundLeft
+    cite_sh.Left += shift
+
+
+def clean_placeholders(slide):
+    for sh in list(slide.Shapes):
+        try:
+            if sh.Type == 14:  # msoPlaceholder
+                txt = words(sh).strip() if sh.HasTextFrame else ''
+                if not txt or txt.startswith(('单击此处添加', 'Click to add')) or txt == 'vv':
+                    sh.Delete()
+        except Exception:
+            pass
+
+
+def base_slide_source(level, spec):
+    """Return (source_pptx_path, 1-based_page) used as the base slide for a given spec."""
+    master = LEVEL_MASTERS[level]
+    stype = spec['type']
+    if stype == 'cover':
+        return master, 1
+    if stype == 'section':
+        return master, 3
+    if stype == 'fulltext':
+        return LEVEL_MASTERS['L1'], 2
+    if stype == 'reading':
+        return master, 4
+    if stype == 'study_split':
+        return SHARED, CATEGORY_PAGE.get(spec.get('category'), 1)
+    if stype == 'study_wide':
+        return LEVEL_MASTERS['L3'], 11
+    if stype in ('prompt', 'table', 'board'):
+        return SHARED, 1
+    if stype == 'appreciation':
+        return LEVEL_MASTERS['L1'], 29
+    if stype == 'summary':
+        return SHARED, 16
+    raise ValueError(f'不支持的页型：{stype}')
+
+
+def resolve_reading_marks(level, spec):
+    """Normalize reading-slide marks by level policy:
+    - L1 / L2: ALWAYS use precise highlight brush ('brush') hugging exact sentence start..end;
+    - L3: ALWAYS use precise orange dashed frame ('frame', auto big+small boxes for partial lines),
+      preserving explicit multi-color brush only when a slide distinguishes multiple characters by color.
+    """
+    if 'focus' in spec and spec['focus']:
+        f = spec['focus']
+        item = dict(f) if isinstance(f, dict) else {'text': f}
+        item['mode'] = 'frame' if level == 'L3' else 'brush'
+        item.setdefault('color', spec.get('color', 'orange'))
+        return [item]
+    raw = spec.get('marks') or []
+    if not raw:
+        return []
+    items = [dict(m) if isinstance(m, dict) else {'text': m} for m in raw]
+    distinct_colors = {it.get('color', spec.get('color', 'orange')) for it in items}
+    for it in items:
+        it.setdefault('color', spec.get('color', 'orange'))
+        if level in ('L1', 'L2'):
+            it['mode'] = 'brush'
+        else:
+            # L3 defaults to dashed frame; keep explicit brush only for multi-color character contrast
+            if not (it.get('mode') == 'brush' and len(distinct_colors) > 1):
+                it['mode'] = 'frame'
+    return items
+
+
+def collect_slide_injections(plan, level):
+    """Statically scan lesson_plan slides and return {slide_idx_1based: [(src_key, page, shape_id), ...]}."""
+    result = {}
+
+    def _add(bucket, key):
+        if key not in bucket:
+            bucket.append(key)
+
+    def _add_callouts(bucket, spec_val):
+        if not spec_val:
+            return
+        items = spec_val if isinstance(spec_val, list) else [spec_val]
+        for it in items:
+            style = 'orange_grad' if isinstance(it, str) else it.get('style', 'orange_grad')
+            _add(bucket, ('M', 1, CALLOUT_ID.get(style, 15)))
+
+    def _add_theme_tags(bucket, spec_val):
+        if not spec_val:
+            return
+        items = spec_val if isinstance(spec_val, list) else [spec_val]
+        for it in items:
+            style = 'l1_orange' if isinstance(it, str) else it.get('style', 'l1_orange')
+            for sid in HIERARCHY_TAG.get(style, [8]):
+                _add(bucket, ('M', 9, sid))
+
+    def _add_seq_cards(bucket, spec_val):
+        if not spec_val:
+            return
+        for sid in (19, 23, 24):
+            _add(bucket, ('M', 9, sid))
+
+    def _add_title_note(bucket, spec_val):
+        if not spec_val:
+            return
+        for sid in (15, 6, 7):
+            _add(bucket, ('M', 5, sid))
+
+    def _add_syntax(bucket):
+        for sid in (8, 12, 13):
+            _add(bucket, ('M', 6, sid))
+
+    def _add_board(bucket, b):
+        if not b:
+            return
+        if isinstance(b, list):
+            for it in b:
+                _add_board(bucket, it)
+            return
+        raw_kind = b.get('kind', 'character')
+        btype = BOARD_KIND_MAP.get(raw_kind, raw_kind)
+        if btype == 'character':
+            _add(bucket, ('M', 3, 7))
+        elif btype in ('definitions', 'blue_dashed'):
+            _add(bucket, ('M', 3, 16))
+        elif btype == 'question_bar':
+            _add(bucket, ('M', 4, 15))
+        elif btype == 'reading_task':
+            _add(bucket, ('M', 4, 14))
+        elif btype == 'moral':
+            _add(bucket, ('M', 4, 17))
+            _add(bucket, ('M', 4, 4))
+        elif btype == 'title_note':
+            _add_title_note(bucket, b)
+        elif btype == 'idiom':
+            _add(bucket, ('M', 5, 11))
+            _add(bucket, ('M', 5, 19))
+        elif btype == 'syntax':
+            _add_syntax(bucket)
+        elif btype == 'allusion':
+            _add(bucket, ('M', 7, 4))
+            _add(bucket, ('M', 7, 5))
+        elif btype == 'pin_moral':
+            _add(bucket, ('M', 8, 17))
+        elif btype == 'focus_note':
+            _add(bucket, ('M', 5, 10))
+        elif btype == 'reading_frame':
+            _add(bucket, ('M', 6, 16))
+        elif btype == 'sentence_gloss':
+            _add(bucket, ('M', 8, 8))
+        elif btype == 'sequence_card':
+            _add_seq_cards(bucket, b)
+
+    def _add_marks(bucket, marks_spec, has_frame_proto=False):
+        if not marks_spec:
+            return
+        for m in marks_spec:
+            if isinstance(m, str):
+                mode, color = 'brush', 'orange'
+            else:
+                mode = m.get('mode', 'brush')
+                color = m.get('color', 'orange')
+            if mode == 'frame':
+                if not has_frame_proto:
+                    _add(bucket, ('M', 6, 16))
+            else:
+                _add(bucket, ('M', 2, BRUSH_ID.get(color, 40)))
+
+    for idx, spec in enumerate(plan.get('slides', []), 1):
+        stype = spec['type']
+        bucket = []
+        if stype == 'fulltext':
+            _add_title_note(bucket, spec.get('title_note'))
+        elif stype == 'reading':
+            marks_spec = resolve_reading_marks(level, spec)
+            _add_marks(bucket, marks_spec, has_frame_proto=(level in READING_FRAME_ID))
+            _add_title_note(bucket, spec.get('title_note'))
+            if spec.get('focus_note'):
+                _add(bucket, ('M', 5, 10))
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_seq_cards(bucket, spec.get('sequence_cards'))
+            _add_board(bucket, spec.get('board'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        elif stype == 'study_split':
+            marks_spec = spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else [])
+            _add_marks(bucket, marks_spec, has_frame_proto=False)
+            if spec.get('syntax'):
+                _add_syntax(bucket)
+            else:
+                raw_defs = spec.get('definitions', [])
+                line_cats = {}
+                for i_d, item in enumerate(raw_defs):
+                    if isinstance(item, dict) and item.get('category'):
+                        line_cats[i_d] = item['category']
+                if spec.get('category') and not line_cats and raw_defs:
+                    line_cats[len(raw_defs) - 1] = spec['category']
+                for cat_name in line_cats.values():
+                    src_p = CATEGORY_PAGE.get(cat_name)
+                    if src_p:
+                        _add(bucket, ('S', src_p, 3))
+            if spec.get('translation'):
+                _add(bucket, ('M', 8, 8))
+            _add_title_note(bucket, spec.get('title_note'))
+            if spec.get('focus_note'):
+                _add(bucket, ('M', 5, 10))
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        elif stype == 'study_wide':
+            marks_spec = spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else [])
+            _add_marks(bucket, marks_spec, has_frame_proto=False)
+            if spec.get('translation'):
+                _add(bucket, ('M', 8, 8))
+            _add_title_note(bucket, spec.get('title_note'))
+            if spec.get('focus_note'):
+                _add(bucket, ('M', 5, 10))
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_seq_cards(bucket, spec.get('sequence_cards'))
+            _add_board(bucket, spec.get('board'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        elif stype == 'prompt':
+            kind = spec.get('prompt_kind', 'think')
+            _add(bucket, ('M', 4, 15) if kind != 'reading_task' else ('M', 4, 14))
+            if spec.get('answer'):
+                _add(bucket, ('M', 3, 16))
+            _add_callouts(bucket, spec.get('callout'))
+        elif stype == 'appreciation':
+            _add_marks(bucket, spec.get('marks', []), has_frame_proto=False)
+            if spec.get('translation'):
+                _add(bucket, ('M', 8, 8))
+            _add_title_note(bucket, spec.get('title_note'))
+            if spec.get('focus_note'):
+                _add(bucket, ('M', 5, 10))
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_seq_cards(bucket, spec.get('sequence_cards'))
+            _add_board(bucket, spec.get('board'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        elif stype == 'table':
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_title_note(bucket, spec.get('title_note'))
+            _add_board(bucket, spec.get('board'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        elif stype == 'board':
+            _add_theme_tags(bucket, spec.get('theme_tag'))
+            _add_title_note(bucket, spec.get('title_note'))
+            _add_seq_cards(bucket, spec.get('sequence_cards'))
+            _add_board(bucket, spec.get('board'))
+            _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
+        if bucket:
+            result[idx] = bucket
+    return result
+
+
+class LessonRenderer:
+    def __init__(self, app, level, meta, *, can_park=False, shared_deck=None):
+        require(level in LEVEL_MASTERS, f'不支持的级别：{level}（应为 L1/L2/L3）')
+        self.app = app
+        self.level = level
+        self.master_path = LEVEL_MASTERS[level]
+        self.meta = meta
+        self.can_park = can_park
+        self.shared_deck = shared_deck
+        self._tpl_cache = {}        # (resolved_source, page) -> parked template slide
+        self._parked_count = 0
+        self._pre_slide = None      # Active pre-scaffolded slide during Stage 3
+        self.fulltext_slide = None  # Cached unmarked fulltext slide for reading reuse
+        self.reading_cache = {}     # Cached multi-page reading slides by page_key
+        self.state_map = []
+
+    def _page_from(self, deck, source, page):
+        """Return active Stage-3 slide, or insert template slide once and duplicate in memory."""
+        if self._pre_slide is not None:
+            return self._pre_slide
+        key = (str(Path(source).resolve()), int(page))
+        tpl = self._tpl_cache.get(key)
+        if tpl is None:
+            tpl = page_from(deck, source, page)
+            if not self.can_park:
+                return tpl
+            tpl.MoveTo(1)
+            self._tpl_cache[key] = tpl
+            self._parked_count += 1
+        dup = tpl.Duplicate().Item(1)
+        dup.MoveTo(deck.Slides.Count)
+        return dup
+
+    def scaffold_slides(self, deck, slides_spec):
+        """Stage 1: append all base template slides in order using cached in-memory duplicates."""
+        for spec in slides_spec:
+            src_path, src_page = base_slide_source(self.level, spec)
+            self._page_from(deck, src_path, src_page)
+
+    def render_preinjected(self, deck, slides_spec):
+        """Stage 3: lay out every pre-scaffolded & OOXML-injected slide with zero clipboard usage."""
+        for idx, spec in enumerate(slides_spec, 1):
+            stype = spec['type']
+            handler = getattr(self, f'build_{stype}', None)
+            require(handler is not None, f'不支持的页型：{stype}')
+            self._pre_slide = deck.Slides.Item(idx)
+            try:
+                slide = handler(deck, None, spec)
+            finally:
+                self._pre_slide = None
+            cleanup_preinjected(slide)
+            clean_placeholders(slide)
+            put_notes(slide, spec.get('notes', ''))
+            self.state_map.append({
+                'page': idx,
+                'type': stype,
+                'section': spec.get('section', ''),
+                'notes': spec.get('notes', ''),
+            })
+
+    def render(self, deck, material, slides_spec):
+        for spec in slides_spec:
+            stype = spec['type']
+            handler = getattr(self, f'build_{stype}', None)
+            require(handler is not None, f'不支持的页型：{stype}')
+            slide = handler(deck, material, spec)
+            clean_placeholders(slide)
+            put_notes(slide, spec.get('notes', ''))
+            self.state_map.append({
+                'page': slide.SlideIndex,
+                'type': stype,
+                'section': spec.get('section', ''),
+                'notes': spec.get('notes', ''),
+            })
+
+    def build_cover(self, deck, material, spec):
+        s = self._page_from(deck, self.master_path, 1)
+        keep_ids(s, {4, 10, 11, 12})
+        return s
+
+    def build_section(self, deck, material, spec):
+        s = self._page_from(deck, self.master_path, 3)
+        keep_ids(s, {4, 9})
+        set_group_text(by_id(s, 9), spec['title'])
+        return s
+
+    def build_fulltext(self, deck, material, spec):
+        # Always base fulltext on L1 P02's clean square-frame + bamboo layout (identical canvas 960x540 across levels)
+        s = self._page_from(deck, LEVEL_MASTERS['L1'], 2)
+        keep_ids(s, {4, 5, 6, 7})
+        by_id(s, 5).Name, by_id(s, 6).Name = '全文｜方框背景', '全文｜竹叶'
+        title_sh, body_sh = by_id(s, 4), by_id(s, 7)
+        title_sh.Name, body_sh.Name = '全文｜篇名', '全文｜原文'
+        paragraphs = spec['paragraphs']
+        full = '\r'.join(paragraphs)
+        author = spec.get('author') or self.meta.get('author', '')
+        title = spec.get('title') or self.meta['title']
+        citation = spec.get('citation') or self.meta.get('book_citation', '')
+
+        n_chars = len(full)
+        if n_chars <= 75:
+            bx, bw = 146.0, 668.0
+        elif n_chars <= 160:
+            bx, bw = 122.0, 716.0
+        else:
+            bx, bw = 98.0, 764.0
+        top_limit = 148 if author else 128
+        max_h = 294 if author else 314
+        set_geometry(body_sh, bx, top_limit, bw, max_h)
+        for size in (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16):
+            set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
+            h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+            if h <= max_h:
+                break
+        body_sh.Top = top_limit + max(0, (max_h - h) / 2)
+        body_sh.Height = min(max_h, max(48.0, h + 16.0))
+
+        # Match L1/L2 finalized proportions: title is only 2-3pt larger than body (e.g. 30pt vs 28pt)
+        title_sz = max(21, min(30, round(size + 3)))
+        author_sz = max(15.5, min(20, round(size * 0.78)))
+        if author:
+            set_geometry(title_sh, 180, body_sh.Top - (title_sz + author_sz + 24), 600, title_sz + 12)
+            set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+            au = title_sh.Duplicate().Item(1)
+            au.Name = '全文｜作者'
+            set_geometry(au, 180, body_sh.Top - (author_sz + 14), 600, author_sz + 8)
+            set_text_box(au, author, font=BODY, size=author_sz, line=round(author_sz * 1.28, 1), align=2, color=GRAY)
+        else:
+            set_geometry(title_sh, 180, body_sh.Top - (title_sz + 20), 600, title_sz + 14)
+            set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+
+        if citation:
+            c = title_sh.Duplicate().Item(1)
+            c.Name = '全文｜出处'
+            set_geometry(c, 117, 446, 730, 31)
+            set_text_box(c, citation, font=BODY, size=min(22, max(18, round(size * 0.78))), line=26, align=3, color=DARK)
+            align_citation(c, body_sh, bx, bw)
+
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+
+        self.fulltext_slide = s
+        return s
+
+    def build_reading(self, deck, material, spec):
+        s = self._page_from(deck, self.master_path, 4)
+        label_id = READING_LABEL_ID[self.level]
+        frame_id = READING_FRAME_ID.get(self.level)
+        keep_ids(s, {9, 6, 13, label_id} | ({frame_id} if frame_id else set()))
+        by_id(s, 9).Name = '通读｜卷轴背景'
+        by_id(s, 6).Name = '全文｜竹叶'
+        by_id(s, 13).Name = '通读｜环节横幅'
+        lab = by_id(s, label_id)
+        lab.Name = '通读｜结构花字'
+        frame_proto = by_id(s, frame_id) if frame_id else None
+
+        # Support multi-page reading via optional paragraphs / page_key (keeping author & typography consistent!)
+        page_key = spec.get('page_key')
+        if spec.get('paragraphs'):
+            require(self.fulltext_slide is not None, 'reading 页型之前必须先有一个 fulltext 页')
+            for nm in ('全文｜原文', '全文｜篇名', '全文｜出处', '全文｜作者'):
+                try:
+                    src_sh = self.fulltext_slide.Shapes.Item(nm)
+                except Exception:
+                    continue
+                dst_sh = clone_textbox(s, src_sh)
+                dst_sh.Name = nm
+            body_sh = s.Shapes.Item('全文｜原文')
+            title_sh = s.Shapes.Item('全文｜篇名')
+            has_author = False
+            try:
+                au_sh = s.Shapes.Item('全文｜作者')
+                has_author = True
+            except Exception:
+                au_sh = None
+            full = '\r'.join(spec['paragraphs'])
+            n_chars = len(full)
+            bx, bw = (146.0, 668.0) if n_chars <= 75 else ((122.0, 716.0) if n_chars <= 160 else (100.0, 760.0))
+            body_top, body_max_h = (136, 304) if has_author else (118, 324)
+            set_geometry(body_sh, bx, body_top, bw, body_max_h)
+            for size in (25, 24, 22, 20, 19, 18, 16.5, 15.5, 14.5):
+                set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
+                h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+                if h <= body_max_h:
+                    break
+            body_sh.Top = body_top + max(0, (body_max_h - h) / 2)
+            body_sh.Height = min(body_max_h, max(48.0, h + 16.0))
+            title_sz = max(21, min(30, round(size + 3)))
+            set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+            if has_author:
+                au_sz = max(15.5, min(19, round(size * 0.78)))
+                set_geometry(title_sh, 180, 68, 600, title_sz + 10)
+                set_geometry(au_sh, 180, 68 + title_sz + 6, 600, au_sz + 8)
+                set_text_box(au_sh, words(au_sh), font=BODY, size=au_sz, line=round(au_sz * 1.28, 1), align=2, color=GRAY)
+            else:
+                set_geometry(title_sh, 180, 76, 600, title_sz + 10)
+            if page_key:
+                self.reading_cache[page_key] = s
+        else:
+            ref_slide = self.reading_cache.get(page_key) if page_key else self.fulltext_slide
+            require(ref_slide is not None, 'reading 页型找不到对应的基准全文页')
+            for nm in ('全文｜原文', '全文｜篇名', '全文｜出处', '全文｜作者'):
+                try:
+                    src_sh = ref_slide.Shapes.Item(nm)
+                except Exception:
+                    continue
+                dst_sh = clone_textbox(s, src_sh)
+                dst_sh.Name = nm
+
+        body_sh = s.Shapes.Item('全文｜原文')
+        marks_spec = resolve_reading_marks(self.level, spec)
+        mark_prefix = '通读｜刷条｜' if self.level in ('L1', 'L2') else '通读｜结构框｜'
+        rects = apply_marks(s, material, body_sh, marks_spec, prefix=mark_prefix, frame_proto=frame_proto)
+        if frame_proto is not None:
+            frame_proto.Delete()
+
+        label_text = spec.get('label')
+        if label_text and rects:
+            blocked = group_lines(char_boxes(body_sh)) + [ink_box(s.Shapes.Item('全文｜篇名'))]
+            try:
+                blocked.append(ink_box(s.Shapes.Item('全文｜出处')))
+            except Exception:
+                pass
+            place_structure_label(lab, label_text, rects, blocked)
+        else:
+            lab.Delete()
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if spec.get('focus_note'):
+            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom')
+        if spec.get('theme_tag'):
+            place_theme_tag(s, material, spec['theme_tag'])
+        if spec.get('sequence_cards'):
+            place_sequence_cards(s, material, spec['sequence_cards'])
+        if spec.get('board'):
+            place_board(s, material, spec['board'], layout='bottom')
+        if spec.get('callout') or spec.get('callouts'):
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'),
+                          anchor_rects=rects, blocked=group_lines(char_boxes(body_sh)), text_sh=body_sh)
+        return s
+
+    def build_study_split(self, deck, material, spec):
+        category = spec.get('category')
+        shared_page = CATEGORY_PAGE.get(category, 1)
+        s = self._page_from(deck, SHARED, shared_page)
+        slot_names = {
+            4: '研读｜背景', 5: '研读｜横幅', 6: '研读｜左板', 14: '研读｜标题',
+            15: '研读｜词义板', 21: '研读｜释义', 17: '研读｜原文', 22: '研读｜出处', 2: '研读｜词义板头',
+        }
+        for sid, nm in slot_names.items():
+            by_id(s, sid).Name = nm
+        if category and shared_page in CATEGORY_PAGE.values():
+            cap = by_id(s, 3)
+            cap.Name = '研读｜分类胶囊'
+        else:
+            cap = None
+
+        if spec.get('section'):
+            set_group_text(s.Shapes.Item('研读｜标题'), spec['section'])
+        hdr_sh = s.Shapes.Item('研读｜词义板头')
+        if spec.get('header'):
+            set_group_text(hdr_sh, spec['header'])
+        # Restore standard finalized header capsule proportions & exact vertical centering (matched to Suwu finalized deck)
+        try:
+            if hdr_sh.Type == 6 and hdr_sh.GroupItems.Count >= 2:
+                set_geometry(hdr_sh, 612.5, 150.4, 146.7, 45.4)
+                for gi in range(1, hdr_sh.GroupItems.Count + 1):
+                    it = hdr_sh.GroupItems.Item(gi)
+                    if it.HasTextFrame and words(it).strip():
+                        tf = it.TextFrame2
+                        tf.VerticalAnchor = 1
+                        tf.MarginTop = 3.6
+                        tf.MarginBottom = 3.6
+                        tf.TextRange.Font.Size = 24.0
+                        tf.TextRange.ParagraphFormat.Alignment = 2
+                        tf.TextRange.ParagraphFormat.LineRuleWithin = -1
+                        tf.TextRange.ParagraphFormat.SpaceWithin = 1.0
+                        set_geometry(it, 612.5, 158.2, 146.7, 36.4)
+                    else:
+                        set_geometry(it, 619.1, 150.4, 133.5, 45.4)
+        except Exception:
+            pass
+
+        # Left board: breathing-room layout (frame L=116.5, T=87.8, W=391.8, H=364.4)
+        orig_sh = s.Shapes.Item('研读｜原文')
+        orig_text = spec['original']
+        n_orig = len(orig_text)
+        pad_mode = spec.get('padding') or self.meta.get('padding', 'normal')
+        if n_orig <= 38:
+            sz_cands = (26, 25, 24, 22, 20)
+        elif n_orig <= 75:
+            sz_cands = (24, 23, 22, 20, 18.5)
+        elif n_orig <= 105:
+            sz_cands = (21, 20, 18.5, 17, 15.5)
+        else:
+            sz_cands = (19, 18, 16.5, 15, 14)
+        ox, ow, sz, actual_h = smart_left_layout(
+            orig_sh, orig_text,
+            frame_left=116.5, frame_width=391.8, frame_top=87.8, frame_height=364.4,
+            top_reserve=42.0, bottom_reserve=76.0, min_side_pad=34.0,
+            max_fill_ratio=0.81 if n_orig <= 75 else 0.83,
+            sz_cands=sz_cands,
+            line_ratio_fn=lambda x: 1.62 if x >= 25 else (1.50 if x >= 23 else 1.42),
+            width_deltas=(0.0, -6.0),
+            padding=pad_mode,
+        )
+        # Optical vertical centering (slightly above geometric center: 42% top / 58% bottom)
+        cite_gap, cite_h = 16.0, 24.0
+        block_h = actual_h + cite_gap + cite_h
+        orig_top = 103.0 + max(18.0, (334.0 - block_h) * 0.42)
+        set_geometry(orig_sh, ox, orig_top, ow, actual_h + 8.0)
+        orig_sh.TextFrame2.VerticalAnchor = 1
+
+        # Citation at bottom-right of left board
+        cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+        cite_sh = s.Shapes.Item('研读｜出处')
+        set_geometry(cite_sh, 155, orig_top + actual_h + cite_gap, 326, 28)
+        set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
+        align_citation(cite_sh, orig_sh, ox, ow)
+
+        # Highlights and red words on original text
+        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
+        apply_red(orig_sh, spec.get('red', []))
+
+        # Right board: syntax replacement OR definitions (supports both plain strings and {"text": ..., "category": ...})
+        if spec.get('syntax'):
+            if cap is not None:
+                cap.Delete()
+            place_syntax(s, material, spec['syntax'])
+        else:
+            raw_defs = spec.get('definitions', [])
+            defs_texts = []
+            line_cats = {}
+            for i_d, item in enumerate(raw_defs):
+                if isinstance(item, dict):
+                    t = item['text']
+                    if item.get('pinyin'):
+                        t = _inject_inline_pinyin(t, item['pinyin'])
+                    if item.get('category'):
+                        line_cats[i_d] = item['category']
+                else:
+                    t = item
+                t = normalize_pinyin_parens(t)
+                defs_texts.append(t if t.rstrip('”’」』）').endswith(('。', '？', '！')) else t + '。')
+            if category and not line_cats and defs_texts:
+                line_cats[len(defs_texts) - 1] = category
+            # Inline parenthesized pinyin right after headword (e.g. 衣(yì)：穿。), replacing old floating ruby
+            if spec.get('pinyin') and defs_texts:
+                target_idx = spec.get('pinyin_line', len(defs_texts) - 1)
+                target_idx = max(0, min(len(defs_texts) - 1, target_idx))
+                defs_texts[target_idx] = _inject_inline_pinyin(defs_texts[target_idx], spec['pinyin'])
+
+            defs_sh = s.Shapes.Item('研读｜释义')
+            set_geometry(defs_sh, 538, 212, 298, 196)
+            for dsz in (24, 22, 20, 18.5, 17):
+                set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line=round(dsz * 1.50, 1), align=1, anchor=1)
+                if not defs_texts or (ink_box(defs_sh)[3] - ink_box(defs_sh)[1] <= 190):
+                    break
+
+            # Place compact inline category capsules right next to their corresponding definition line
+            if cap is not None:
+                cap.Delete()
+            if line_cats and defs_texts:
+                def _place_caps(sd=None):
+                    for idx_line, cat_name in line_cats.items():
+                        src_p = CATEGORY_PAGE.get(cat_name)
+                        if not src_p:
+                            continue
+                        new_cap = clone_preinjected(s, 'S', src_p, 3, fallback_deck=sd, fallback_paste=paste)
+                        new_cap.Name = f'研读｜分类胶囊｜{idx_line + 1}'
+                        place_inline_capsule(s, new_cap, defs_sh, idx_line)
+                all_pre = all(
+                    find_preinjected(s, 'S', CATEGORY_PAGE[c], 3) is not None
+                    for c in line_cats.values() if c in CATEGORY_PAGE
+                )
+                if all_pre:
+                    _place_caps(None)
+                elif self.shared_deck is not None:
+                    _place_caps(self.shared_deck)
+                else:
+                    with saved_copy(self.app, SHARED) as (shared_deck, _):
+                        _place_caps(shared_deck)
+
+        # Optional sentence translation box (item11) / title note (item06) / theme tag (item12..25)
+        if spec.get('translation'):
+            place_translation_tag(s, material, spec['translation'], default_rect=(148.0, 96.0, 336.0, 42.0))
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if spec.get('focus_note'):
+            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom')
+        if spec.get('theme_tag'):
+            place_theme_tag(s, material, spec['theme_tag'])
+
+        # Optional short keyword callout
+        if spec.get('callout') or spec.get('callouts'):
+            # Block body lines, citation, and right board (green frame border may be overlapped)
+            frame_obs = group_lines(char_boxes(orig_sh)) + [
+                ink_box(cite_sh),
+                (512.0, 88.0, 868.0, 462.0),
+            ]
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'),
+                          anchor_rects=rects, blocked=frame_obs, text_sh=orig_sh)
+        return s
+
+    def build_study_wide(self, deck, material, spec):
+        orig_text = spec['original']
+        # Always use L3 P11's native wide green frame locked to exact human proportions (104.7, 116.2, 754.4, 327.0)
+        s = self._page_from(deck, LEVEL_MASTERS['L3'], 11)
+        keep_ids(s, {4, 5, 6, 14, 7})
+        by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 6).Name, by_id(s, 14).Name = (
+            '研读｜背景', '研读｜横幅', '研读｜宽板', '研读｜标题'
+        )
+        if spec.get('section'):
+            set_group_text(s.Shapes.Item('研读｜标题'), spec['section'])
+
+        board = s.Shapes.Item('研读｜宽板')
+        n_orig = len(orig_text)
+        pad_mode = spec.get('padding') or self.meta.get('padding', 'normal')
+        has_bottom_board, btype, bottom_board_h = _detect_bottom_board(spec)
+        show_cite = (not has_bottom_board) and spec.get('show_citation', True)
+        orig_sh = by_id(s, 7)
+        orig_sh.Name = '研读｜原文'
+        wide_cands = (26, 25, 24, 22, 20) if n_orig <= 50 else ((24, 23, 22, 20, 18.5) if n_orig <= 95 else (22, 21, 20, 18.5, 17))
+        max_frame_h = 268.0 if has_bottom_board else 352.0
+        set_geometry(board, 104.7, 116.2, 754.4, max_frame_h)
+        tx, tw, sz, actual_h = smart_left_layout(
+            orig_sh, orig_text,
+            frame_left=104.7, frame_width=754.4, frame_top=116.2, frame_height=max_frame_h,
+            top_reserve=34.0 if has_bottom_board else 44.0,
+            bottom_reserve=34.0 if has_bottom_board else (78.0 if show_cite else 44.0),
+            min_side_pad=60.0,
+            max_fill_ratio=0.83 if n_orig <= 110 else 0.85,
+            sz_cands=wide_cands,
+            line_ratio_fn=lambda x: 1.60 if x >= 25 else 1.52,
+            width_deltas=(0.0, -8.0, -16.0),
+            padding=pad_mode,
+        )
+
+        # Unified optical vertical centering inside scroll [66, 504]
+        cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
+        block_h = actual_h + cite_gap + cite_h
+        raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(236.0, min(max_frame_h, block_h + 94.0))
+        bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
+        set_geometry(board, 104.7, bt, 754.4, bh)
+        white_h = bh - 32.0
+        orig_top = bt + 16.0 + max(16.0, (white_h - block_h) * 0.43)
+        set_geometry(orig_sh, tx, orig_top, tw, actual_h + 8.0)
+        orig_sh.TextFrame2.VerticalAnchor = 1
+        cy = orig_top + actual_h + cite_gap
+
+        cite_sh = None
+        if show_cite:
+            cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+            cite_sh = orig_sh.Duplicate().Item(1)
+            cite_sh.Name = '研读｜出处'
+            set_geometry(cite_sh, tx, cy, tw, 28)
+            set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
+            align_citation(cite_sh, orig_sh, tx, tw)
+
+        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
+        apply_red(orig_sh, spec.get('red', []))
+        apply_inline_notes(s, orig_sh, spec.get('inline_notes'))
+
+        if spec.get('translation'):
+            place_translation_tag(s, material, spec['translation'], default_rect=(180.0, bt + bh + 12.0, 600.0, 48.0), anchor_rects=rects)
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if spec.get('focus_note'):
+            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom', bottom_y=board_y)
+        if spec.get('theme_tag'):
+            place_theme_tag(s, material, spec['theme_tag'])
+        if spec.get('sequence_cards'):
+            place_sequence_cards(s, material, spec['sequence_cards'], default_y=board_y if board_y is not None else 338.0)
+        if spec.get('board'):
+            place_board(s, material, spec['board'], layout='bottom', bottom_y=board_y)
+        if spec.get('callout') or spec.get('callouts'):
+            frame_obs = group_lines(char_boxes(orig_sh))
+            if cite_sh is not None:
+                frame_obs.append(ink_box(cite_sh))
+            if board_y is not None and bottom_board_h > 0:
+                frame_obs.append((100.0, board_y - 6.0, 865.0, board_y + bottom_board_h + 6.0))
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'),
+                          anchor_rects=rects, blocked=frame_obs, text_sh=orig_sh,
+                          frame_rect=(104.7, bt, 754.4, bh))
+        return s
+
+    def build_prompt(self, deck, material, spec):
+        s = self._page_from(deck, SHARED, 1)
+        keep_ids(s, {4, 5, 14})
+        by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '交互｜背景', '交互｜横幅', '交互｜标题'
+        set_group_text(s.Shapes.Item('交互｜标题'), spec.get('section', '语段研读'))
+
+        kind = spec.get('prompt_kind', 'think')  # unified rounded green bar (item03) for all questions; 'reading_task' -> item04
+        if kind != 'reading_task':
+            q = clone_preinjected(s, 'M', 4, 15, fallback_deck=material, fallback_paste=paste)
+            q.Name = '交互｜提问横条'
+            try:
+                q.AutoShapeType = 5  # msoShapeRoundedRectangle
+            except Exception:
+                pass
+            q_txt = normalize(spec['question'])
+            q_lines = max(1, math.ceil(len(q_txt) / 23))
+            qh = 64.0 if q_lines == 1 else (96.0 if q_lines == 2 else 128.0)
+            qy = (142.0 if spec.get('answer') else (268.0 - qh / 2))
+            set_geometry(q, 110.0, qy, 740.0, qh)
+            qsz = 26 if q_lines == 1 else (23 if q_lines == 2 else 20)
+            # Preserve item03's native brown-text + white-glow aesthetic; only update text, size and centered padding
+            for leaf in walk_text_shapes(q):
+                tf = leaf.TextFrame2
+                tf.WordWrap = -1
+                tf.AutoSize = 0
+                tf.VerticalAnchor = 3
+                tf.MarginLeft = tf.MarginRight = 24
+                tf.MarginTop = tf.MarginBottom = 6
+                tr = tf.TextRange
+                tr.Text = q_txt
+                tr.Font.Size = qsz
+                tr.ParagraphFormat.Alignment = 2
+                tr.ParagraphFormat.LineRuleWithin = 0
+                tr.ParagraphFormat.SpaceWithin = round(qsz * 1.40, 1)
+                break
+        else:
+            q = clone_preinjected(s, 'M', 4, 14, fallback_deck=material, fallback_paste=paste)
+            q.Name = '交互｜思考板'
+            q_label = spec.get('prompt_title', '读一读：')
+            q_text = normalize(spec['question'])
+            has_ans = bool(spec.get('answer'))
+            qy = 135 if has_ans else 168
+            qh = 175 if has_ans else 200
+            set_geometry(q, 130, qy, 700, qh)
+            text_items = [sh for sh in walk_text_shapes(q) if words(sh).strip()]
+            if len(text_items) >= 2:
+                lbl_sz = 25 if has_ans else 30
+                qsz = (24 if len(q_text) <= 22 else 22) if has_ans else (32 if len(q_text) <= 18 else (28 if len(q_text) <= 32 else 24))
+                text_items[0].TextFrame.TextRange.Text = q_label
+                text_items[0].TextFrame2.WordWrap = 0
+                set_geometry(text_items[0], 178, qy + (26 if has_ans else 34), 240, lbl_sz + 12)
+                text_items[0].TextFrame2.TextRange.Font.Size = lbl_sz
+                set_geometry(text_items[1], 178, qy + (68 if has_ans else 86), 604, qh - (84 if has_ans else 108))
+                set_text_box(text_items[1], q_text, font=BODY, size=qsz, line=round(qsz * 1.42, 1), align=1, indent=0, color=DARK, anchor=3)
+            else:
+                set_group_text(q, f'{q_label}\r{q_text}')
+
+        if spec.get('answer'):
+            raw_ans = clone_preinjected(s, 'M', 3, 16, fallback_deck=material, fallback_paste=paste)
+            if raw_ans.Type == 6:
+                parts = list(raw_ans.Ungroup())
+                ans = parts[0]
+                for extra in parts[1:]:
+                    extra.Delete()
+            else:
+                ans = raw_ans
+            ans.Name = '交互｜揭晓板'
+            set_geometry(ans, 145, 248 if kind != 'reading_task' else 340, 670, 165)
+            set_text_box(ans, spec['answer'], font=BODY, size=24, line=36, align=1, indent=48, anchor=3)
+
+        if spec.get('callout'):
+            place_callout(s, material, spec['callout'])
+        return s
+
+    def build_appreciation(self, deck, material, spec):
+        s = self._page_from(deck, LEVEL_MASTERS['L1'], 29)
+        keep_ids(s, {4, 5, 12, 16, 18, 19})
+        by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 12).Name = '品读｜背景', '品读｜横幅', '品读｜标题'
+        board = by_id(s, 16)
+        board.Name = '品读｜原文框'
+        body_sh = by_id(s, 18)
+        body_sh.Name = '品读｜原文'
+        title_sh = by_id(s, 19)
+        title_sh.Name = '品读｜篇名'
+        set_group_text(s.Shapes.Item('品读｜标题'), spec.get('section', '人物品读'))
+
+        # Dynamic green frame sizing: only slides with an ACTUAL bottom board reserve bottom space;
+        # bare reserve_bottom without a board never shoves the green frame up leaving a giant empty bottom void!
+        b = spec.get('board')
+        needs_bottom_space, btype, bottom_board_h = _detect_bottom_board(spec)
+        # Match finalized PPTs: appreciation green frames do NOT show a redundant title inside unless explicitly requested
+        hide_title = not bool(spec.get('show_title', False))
+        # Auto-detect fulltext reuse: if appreciation displays the full lesson text (or requests reuse_fulltext),
+        # keep the exact clean scroll fulltext layout from fulltext_slide instead of cramming 5 paragraphs into a green box!
+        paragraphs = spec['paragraphs']
+        full = '\r'.join(paragraphs)
+        fulltext_match = False
+        if self.fulltext_slide is not None:
+            try:
+                ft_txt = words(self.fulltext_slide.Shapes.Item('全文｜原文')).strip()
+                if ft_txt and (spec.get('reuse_fulltext') or (len(full) >= 130 and normalize(full).strip() == normalize(ft_txt).strip())):
+                    fulltext_match = True
+            except Exception:
+                pass
+        no_frame = bool(spec.get('no_frame') or fulltext_match)
+        is_long_body = (len(full) > 110 or len(paragraphs) >= 4)
+
+        pad_mode = spec.get('padding') or self.meta.get('padding', 'normal')
+        show_cite = (not needs_bottom_space and not fulltext_match and spec.get('show_citation', True))
+        cite_y = 376.0
+        tx, tw = 187.0, 590.0
+        frame_rect = None
+        board_y = None
+
+        if no_frame:
+            board.Delete()
+            if fulltext_match:
+                title_sh.Delete()
+                body_sh.Delete()
+                for nm in ('全文｜原文', '全文｜篇名', '全文｜出处', '全文｜作者'):
+                    try:
+                        src_sh = self.fulltext_slide.Shapes.Item(nm)
+                    except Exception:
+                        continue
+                    dst_sh = clone_textbox(s, src_sh)
+                    dst_sh.Name = nm
+                body_sh = s.Shapes.Item('全文｜原文')
+                hide_title = True
+                body_max_h = 0
+            elif hide_title:
+                title_sh.Delete()
+                set_geometry(body_sh, 116.0, 108.0, 728.0, 238.0 if needs_bottom_space else 330.0)
+                body_max_h = 238 if needs_bottom_space else 330
+            else:
+                set_geometry(title_sh, 240.0, 74.0, 480.0, 38.0)
+                set_geometry(body_sh, 116.0, 118.0, 728.0, 224.0 if needs_bottom_space else 318.0)
+                body_max_h = 224 if needs_bottom_space else 318
+            if not hide_title:
+                app_title_sz = 22 if needs_bottom_space else 24
+                set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
+            if body_max_h > 0:
+                for sz in (24, 22, 21, 20, 19, 18, 17, 16, 15, 14):
+                    set_text_box(body_sh, full, font=BODY, size=sz, line=round(sz * 1.44, 1), align=1, indent=sz * 2, after=4, anchor=3 if hide_title else 1)
+                    actual_h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+                    if actual_h <= body_max_h:
+                        break
+        else:
+            # All framed appreciation slides share the EXACT same smart_left_layout & unified optical vertical centering as study_wide
+            if hide_title:
+                title_sh.Delete()
+            else:
+                app_title_sz = 22 if needs_bottom_space else 24
+                set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
+
+            frame_l, frame_w = (96.0, 768.0) if is_long_body else (104.7, 754.4)
+            max_frame_h = 268.0 if needs_bottom_space else (386.0 if is_long_body else 352.0)
+            base_top = 84.0 if needs_bottom_space else (88.0 if is_long_body else 112.0)
+            top_res = 34.0 if needs_bottom_space else (68.0 if not hide_title else 44.0)
+            bot_res = 34.0 if needs_bottom_space else (76.0 if show_cite else 44.0)
+            n_full = len(full)
+            app_cands = (26, 25, 24, 22, 20) if n_full <= 55 else ((24, 23, 22, 20, 18.5, 17) if n_full <= 110 else (21, 20, 19, 18, 17, 16, 15, 14))
+            set_geometry(board, frame_l, base_top, frame_w, max_frame_h)
+            tx, tw, sz, actual_h = smart_left_layout(
+                body_sh, full,
+                frame_left=frame_l, frame_width=frame_w, frame_top=base_top, frame_height=max_frame_h,
+                top_reserve=top_res, bottom_reserve=bot_res,
+                min_side_pad=54.0 if is_long_body else 60.0,
+                max_fill_ratio=0.83 if n_full <= 110 else 0.85,
+                sz_cands=app_cands,
+                line_ratio_fn=lambda x: 1.56 if x >= 24 else 1.46,
+                width_deltas=(0.0, -8.0, -16.0),
+                padding=pad_mode,
+            )
+            cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
+            title_block = 36.0 if not hide_title else 0.0
+            block_h = title_block + actual_h + cite_gap + cite_h
+            raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if needs_bottom_space else max(236.0, min(max_frame_h, block_h + 94.0))
+            bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
+            frame_rect = (frame_l, bt, frame_w, bh)
+            set_geometry(board, frame_l, bt, frame_w, bh)
+            white_h = bh - 32.0
+            block_top = bt + 16.0 + max(16.0, (white_h - block_h) * 0.43)
+            if not hide_title:
+                set_geometry(title_sh, 240.0, block_top, 480.0, 32.0)
+            orig_top = block_top + title_block
+            set_geometry(body_sh, tx, orig_top, tw, actual_h + 8.0)
+            body_sh.TextFrame2.VerticalAnchor = 1
+            cite_y = orig_top + actual_h + cite_gap
+
+        cite_sh = None
+        if show_cite:
+            cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+            cite_sh = body_sh.Duplicate().Item(1)
+            cite_sh.Name = '品读｜出处'
+            set_geometry(cite_sh, tx, cite_y, tw, 28)
+            set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
+            align_citation(cite_sh, body_sh, tx, tw)
+
+        rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜')
+        apply_red(body_sh, spec.get('red', []))
+        apply_inline_notes(s, body_sh, spec.get('inline_notes'))
+        if spec.get('translation'):
+            place_translation_tag(s, material, spec['translation'], default_rect=(180.0, 396.0, 600.0, 48.0), anchor_rects=rects)
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if spec.get('focus_note'):
+            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom', bottom_y=board_y)
+        if spec.get('theme_tag'):
+            place_theme_tag(s, material, spec['theme_tag'])
+        if spec.get('sequence_cards'):
+            place_sequence_cards(s, material, spec['sequence_cards'], default_y=board_y if board_y is not None else (338.0 if needs_bottom_space else 156.0))
+        if b:
+            place_board(s, material, b, layout='bottom' if needs_bottom_space else 'center', bottom_y=board_y)
+
+        if spec.get('callout') or spec.get('callouts'):
+            obs = group_lines(char_boxes(body_sh))
+            if cite_sh is not None:
+                obs.append(ink_box(cite_sh))
+            if not hide_title and not fulltext_match:
+                try:
+                    obs.append(ink_box(title_sh))
+                except Exception:
+                    pass
+            if board_y is not None and bottom_board_h > 0:
+                obs.append((100.0, board_y - 6.0, 865.0, board_y + bottom_board_h + 6.0))
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'),
+                          anchor_rects=rects, blocked=obs, text_sh=body_sh, frame_rect=frame_rect)
+        return s
+
+    def build_table(self, deck, material, spec):
+        """Native editable table slide (e.g. 人物｜行为 contrast, 宴前/宴中/宴后 structure, seating/camp summary)."""
+        s = self._page_from(deck, SHARED, 1)
+        keep_ids(s, {4, 5, 14})
+        by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '表格｜背景', '表格｜横幅', '表格｜标题'
+        set_group_text(s.Shapes.Item('表格｜标题'), spec.get('section', '古文通读'))
+        has_bottom = bool(spec.get('board'))
+        has_tag = bool(spec.get('theme_tag'))
+        top_y = 132.0 if has_tag else 116.0
+        tbl_h = (212.0 if has_bottom else 318.0) - (16.0 if has_tag else 0.0)
+        tbl_spec = spec.get('table') or spec
+        place_native_table(s, tbl_spec, box=(126.0, top_y, 708.0, tbl_h))
+        if has_tag:
+            place_theme_tag(s, material, spec['theme_tag'])
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if has_bottom:
+            place_board(s, material, spec['board'], layout='bottom')
+        if spec.get('callout') or spec.get('callouts'):
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'),
+                          blocked=[(126.0, top_y, 834.0, top_y + tbl_h)])
+        return s
+
+    def build_board(self, deck, material, spec):
+        """Standalone native component slide for full-focus boards (item01..item11, item26 sequence cards, etc.)."""
+        s = self._page_from(deck, SHARED, 1)
+        keep_ids(s, {4, 5, 14})
+        by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '组件｜背景', '组件｜横幅', '组件｜标题'
+        set_group_text(s.Shapes.Item('组件｜标题'), spec.get('section', '语段研读'))
+        if spec.get('theme_tag'):
+            place_theme_tag(s, material, spec['theme_tag'])
+        if spec.get('title_note'):
+            place_title_note(s, material, spec['title_note'])
+        if spec.get('sequence_cards'):
+            place_sequence_cards(s, material, spec['sequence_cards'], default_y=152.0)
+        if spec.get('board'):
+            place_board(s, material, spec['board'], layout='center')
+        if spec.get('callout') or spec.get('callouts'):
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'))
+        return s
+
+    def build_summary(self, deck, material, spec):
+        s = self._page_from(deck, SHARED, 16)
+        by_id(s, 5).Name = '总结｜背景'
+        upper_lbl_sh = by_id(s, 7)
+        lower_lbl_sh = by_id(s, 8)
+        upper_lbl_sh.Name = '总结｜上栏标签'
+        lower_lbl_sh.Name = '总结｜下栏标签'
+        upper_sh = by_id(s, 6)
+        lower_sh = by_id(s, 9)
+        upper_sh.Name = '总结｜文言知识'
+        lower_sh.Name = '总结｜品读收获'
+        v_line = by_id(s, 10)
+        h_line = by_id(s, 11)
+        v_line.Name = '总结｜竖虚线'
+        h_line.Name = '总结｜横虚线'
+
+        upper_lbl = spec.get('upper_label') or '文言知识'
+        lower_lbl = spec.get('lower_label')
+        if not lower_lbl:
+            # Summary lower-left label keeps "品读" first: 人物品读 -> 品读人物, 道理品读 -> 品读道理
+            third_sec = next(
+                (m['section'] for m in reversed(self.state_map) if m.get('section') and m['section'] not in ('古文通读', '语段研读', '总结与收获')),
+                ''
+            )
+            if third_sec.endswith('品读') and len(third_sec) > 2:
+                lower_lbl = '品读' + third_sec[:-2]
+            elif third_sec:
+                lower_lbl = '品读收获'
+            else:
+                lower_lbl = '品读收获'
+
+        # Inner cream board bounds from SHARED slide 16 dashed connectors
+        board_l, board_r = 69.5, 888.0
+        board_t, board_b = 99.1, 470.6
+        board_h = board_b - board_t
+        content_r = 874.0
+
+        raw_k = spec['knowledge']
+        k_lines = [normalize_pinyin_parens(x) for x in raw_k] if isinstance(raw_k, list) else normalize_pinyin_parens(raw_k)
+        takeaway = spec['takeaway']
+        is_list = isinstance(k_lines, list)
+
+        # Auto-select column count (1 / 2 / 3) based on item count & average length
+        cols = spec.get('columns')
+        if cols is None and is_list:
+            n_k = len(k_lines)
+            avg_len = sum(len(x) for x in k_lines) / max(1, n_k)
+            if n_k >= 13 and avg_len <= 15.0:
+                cols = 3
+            elif n_k >= 6 and avg_len <= 20.0:
+                cols = 2
+            else:
+                cols = 1
+        cols = max(1, min(3, int(cols or 1))) if is_list else 1
+
+        # Dynamically choose vertical dashed divider X based on content density (or explicit override)
+        if spec.get('divider_x') is not None:
+            div_x = max(215.0, min(310.0, float(spec['divider_x'])))
+        elif cols == 3:
+            div_x = 248.0
+        elif cols == 2:
+            div_x = 262.0
+        else:
+            div_x = 272.0
+
+        lower_left = div_x + 20.0
+        lower_w = content_r - lower_left
+        upper_left = div_x + (26.0 if cols == 3 else 30.0)
+        upper_total_w = content_r - upper_left
+        gap = 16.0 if cols == 3 else (24.0 if cols == 2 else 0.0)
+        col_w = (upper_total_w - gap * (cols - 1)) / cols
+
+        def balance_chunks(items, n_cols, cw, sz):
+            """Partition items sequentially into n_cols visually balanced columns by estimated wrapped lines."""
+            if n_cols <= 1 or len(items) <= n_cols:
+                return [[x] for x in items] if len(items) <= n_cols else [items]
+            cpl = max(5.0, cw / (sz * 1.02))
+            def est_w(s):
+                return sum(0.55 if (ord(ch) < 128 or ch in 'āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü') else 1.0 for ch in s)
+            weights = [max(1, math.ceil(est_w(x) / cpl)) for x in items]
+            n = len(items)
+            if n_cols == 2:
+                best_split = None
+                for i in range(1, n):
+                    w1, w2 = sum(weights[:i]), sum(weights[i:])
+                    key = (max(w1, w2), abs(w1 - w2), -i)
+                    if best_split is None or key < best_split[0]:
+                        best_split = (key, [items[:i], items[i:]])
+                return best_split[1]
+            # 3 columns
+            best_split = None
+            for i in range(1, n - 1):
+                w1 = sum(weights[:i])
+                for j in range(i + 1, n):
+                    w2 = sum(weights[i:j])
+                    w3 = sum(weights[j:])
+                    m = max(w1, w2, w3)
+                    # Slight preference for col1 >= col2 >= col3 (natural reading waterfall)
+                    order_pen = (0.5 if w3 > w1 else 0.0) + (0.2 if w2 > w1 + 1 else 0.0)
+                    spread = (w1 - m) ** 2 + (w2 - m) ** 2 + (w3 - m) ** 2
+                    key = (m, spread + order_pen, abs(i - (j - i)))
+                    if best_split is None or key < best_split[0]:
+                        best_split = (key, [items[:i], items[i:j], items[j:]])
+            return best_split[1]
+
+        # Pre-measure lower takeaway height across candidate font sizes
+        lower_cands = (21, 20, 19, 18, 17, 16) if (cols >= 2 or (is_list and len(k_lines) >= 8)) else (24, 23, 22, 21, 20, 19, 18)
+        lower_metrics = []
+        set_geometry(lower_sh, lower_left, 320.0, lower_w, 200.0)
+        for lsz in lower_cands:
+            lline = round(lsz * 1.40, 1)
+            set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=lsz * 2, anchor=1)
+            lh = ink_box(lower_sh)[3] - ink_box(lower_sh)[1]
+            lower_metrics.append((lsz, lline, lh))
+
+        # Pre-create column boxes if multi-column
+        col_boxes = [upper_sh]
+        if is_list and cols >= 2:
+            for c_idx in range(1, min(cols, len(k_lines))):
+                dup = upper_sh.Duplicate().Item(1)
+                dup.Name = f'总结｜文言知识｜列{c_idx + 1}'
+                col_boxes.append(dup)
+
+        # Measure upper knowledge height across candidate font sizes
+        upper_cands = (20, 19, 18.5, 18, 17, 16, 15, 14) if cols == 3 else ((21, 20, 19, 18, 17, 16, 15) if cols == 2 else (22, 21, 20, 19, 18, 17, 16))
+        upper_metrics = []
+        for usz in upper_cands:
+            uline = round(usz * (1.33 if cols >= 2 else 1.40), 1)
+            if is_list and cols >= 2:
+                chunks = balance_chunks(k_lines, len(col_boxes), col_w, usz)
+                max_ch = 0.0
+                for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
+                    set_geometry(box, upper_left + c_idx * (col_w + gap), board_t + 16.0, col_w, 300.0)
+                    set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+                    max_ch = max(max_ch, ink_box(box)[3] - ink_box(box)[1])
+                upper_metrics.append((usz, uline, max_ch, chunks))
+            else:
+                k_text = '\r'.join(k_lines) if is_list else k_lines
+                set_geometry(upper_sh, upper_left, board_t + 16.0, upper_total_w, 300.0)
+                set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+                uh = ink_box(upper_sh)[3] - ink_box(upper_sh)[1]
+                upper_metrics.append((usz, uline, uh, None))
+
+        # Jointly pick the most readable & harmonious (upper_sz, lower_sz, div_y)
+        fixed_div_y = float(spec['divider_y']) if spec.get('divider_y') is not None else None
+        best_choice = None
+        for u_rank, (usz, uline, uh, chunks) in enumerate(upper_metrics):
+            for l_rank, (lsz, lline, lh) in enumerate(lower_metrics):
+                if fixed_div_y is not None:
+                    div_y = max(200.0, min(388.0, fixed_div_y))
+                    u_avail = div_y - board_t
+                    l_avail = board_b - div_y
+                    if uh + 24.0 > u_avail or lh + 24.0 > l_avail:
+                        continue
+                else:
+                    min_u_band = uh + 34.0
+                    min_l_band = lh + 32.0
+                    if min_u_band + min_l_band > board_h:
+                        continue
+                    # Check whether a clean div_y exists within [205, 382]
+                    lo_y = max(205.0, board_t + min_u_band)
+                    hi_y = min(382.0, board_b - min_l_band)
+                    if lo_y > hi_y:
+                        continue
+                    # Distribute remaining vertical slack evenly so both bands feel airy
+                    slack = board_h - (uh + lh)
+                    ideal_u_pad = max(17.0, min(slack - 32.0, slack * 0.52) / 2.0)
+                    div_y = max(lo_y, min(hi_y, board_t + uh + ideal_u_pad * 2.0))
+                # Score: prioritize crisp readable upper_sz & lower_sz + visual harmony between the two
+                harmony_pen = abs((lsz - usz) - 1.0) * 1.5
+                score = u_rank * 4.0 + l_rank * 2.5 + harmony_pen
+                if best_choice is None or score < best_choice[0]:
+                    best_choice = (score, usz, uline, uh, chunks, lsz, lline, lh, div_y)
+
+        if best_choice is None:
+            # Fallback to smallest measured sizes
+            usz, uline, uh, chunks = upper_metrics[-1]
+            lsz, lline, lh = lower_metrics[-1]
+            div_y = fixed_div_y if fixed_div_y is not None else max(205.0, min(382.0, board_t + board_h * (uh / max(1.0, uh + lh))))
+        else:
+            _, usz, uline, uh, chunks, lsz, lline, lh, div_y = best_choice
+
+        # Position vertical & horizontal dashed dividers cleanly
+        set_geometry(v_line, div_x, board_t, 0.0, board_h)
+        set_geometry(h_line, board_l, div_y, board_r - board_l, 0.0)
+
+        # Apply final upper layout (top-aligned across columns, vertically centered inside [board_t, div_y])
+        u_band_h = div_y - board_t
+        u_top = board_t + max(12.0, (u_band_h - uh) * 0.48)
+        if is_list and cols >= 2 and chunks:
+            for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
+                set_geometry(box, upper_left + c_idx * (col_w + gap), u_top, col_w, max(36.0, uh + 10.0))
+                set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+        else:
+            k_text = '\r'.join(k_lines) if is_list else k_lines
+            set_geometry(upper_sh, upper_left, u_top, upper_total_w, max(36.0, uh + 10.0))
+            set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+
+        # Apply final lower layout (vertically centered inside [div_y, board_b])
+        l_band_h = board_b - div_y
+        l_top = div_y + max(12.0, (l_band_h - lh) * 0.48)
+        set_geometry(lower_sh, lower_left, l_top, lower_w, max(36.0, lh + 10.0))
+        set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=lsz * 2, anchor=1)
+
+        # Dynamically size & center the two orange section labels in the left column
+        left_w = div_x - board_l
+        max_lbl_len = max(len(upper_lbl), len(lower_lbl), 4)
+        if spec.get('label_size') is not None:
+            lbl_sz = float(spec['label_size'])
+        else:
+            lbl_sz = 20.0
+            for cand_lbl in (28.0, 26.0, 24.0, 22.0, 20.0):
+                if max_lbl_len * cand_lbl <= left_w - 46.0:
+                    lbl_sz = cand_lbl
+                    break
+        lbl_h = lbl_sz * 1.55 + 8.0
+        for lbl_sh, lbl_txt, band_t, band_h in (
+            (upper_lbl_sh, upper_lbl, board_t, u_band_h),
+            (lower_lbl_sh, lower_lbl, div_y, l_band_h),
+        ):
+            lbl_sh.TextFrame.TextRange.Text = normalize(lbl_txt)
+            tf = lbl_sh.TextFrame2
+            tf.WordWrap = 0
+            tf.AutoSize = 0
+            tf.VerticalAnchor = 3
+            tf.MarginLeft = tf.MarginRight = 4
+            tf.MarginTop = tf.MarginBottom = 2
+            tr = tf.TextRange
+            tr.Font.Size = lbl_sz
+            tr.ParagraphFormat.Alignment = 2
+            set_geometry(lbl_sh, board_l + 6.0, band_t + (band_h - lbl_h) / 2.0, left_w - 12.0, lbl_h)
+
+        return s
+
+
+def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False):
+    plan = json.loads(Path(plan_path).read_text(encoding='utf-8-sig'))
+    if not skip_gate:
+        from harness_gate import check_plan
+        gate_errors, gate_warnings = check_plan(plan, recording_path, transcript_path)
+        for w in gate_warnings:
+            print(f'[Harness提醒] {w}')
+        if gate_errors:
+            for e in gate_errors:
+                print(f'[Harness拦截] {e}')
+            raise SystemExit(1)
+    level = plan['level']
+    meta = {
+        'title': plan['title'],
+        'author': plan.get('author', ''),
+        'book_citation': plan.get('book_citation', ''),
+        'lesson_citation': plan.get('lesson_citation', f'——选自{plan["title"]}'),
+    }
+    out_path = Path(out_pptx).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    from win32com.client.dynamic import Dispatch
+    app = Dispatch('PowerPoint.Application')
+
+    clear_render_caches()
+    t_start = time.time()
+    slide_injections = collect_slide_injections(plan, level)
+    renderer = LessonRenderer(app, level, meta, can_park=True)
+
+    with tempfile.TemporaryDirectory(prefix='render-lesson-', dir=out_path.parent) as work:
+        scratch = Path(work) / (uuid4().hex + '.pptx')
+        shutil.copyfile(LEVEL_MASTERS[level], scratch)
+
+        # Stage 1 (COM): scaffold all N base slides via cached in-memory duplicates (zero clipboard)
+        deck = app.Presentations.Open(str(scratch), 0, 0, 0)
+        try:
+            initial_count = deck.Slides.Count
+            renderer.scaffold_slides(deck, plan['slides'])
+            for i in range(initial_count + renderer._parked_count, 0, -1):
+                deck.Slides.Item(i).Delete()
+            deck.Save()
+        finally:
+            if not deck.Saved:
+                deck.Saved = True
+            deck.Close()
+
+        # Stage 2 (OOXML): pre-inject required native component prototypes directly into ZIP (~0.3s, zero clipboard)
+        injected_cnt = inject_prototypes(scratch, {'M': MATERIAL, 'S': SHARED}, slide_injections)
+
+        # Stage 3 (COM): lay out text, marks, and boards in-place with zero Copy()/Paste()
+        deck = app.Presentations.Open(str(scratch), 0, 0, 0)
+        try:
+            renderer.render_preinjected(deck, plan['slides'])
+            deck.Save()
+        finally:
+            if not deck.Saved:
+                deck.Saved = True
+            deck.Close()
+
+        # Verify zero default placeholders before committing output
+        check_placeholders(scratch)
+        scratch.replace(out_path)
+
+    map_path = Path(state_map_path) if state_map_path else out_path.with_name('state-map.json')
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    map_path.write_text(json.dumps({'level': level, 'title': meta['title'], 'slides': renderer.state_map},
+                                   ensure_ascii=False, indent=2), encoding='utf-8')
+    elapsed = time.time() - t_start
+    print(f'Rendered {len(renderer.state_map)} slides ({level}) in {elapsed:.1f}s '
+          f'(0-clipboard, injected={injected_cnt}, cache: tpl={len(renderer._tpl_cache)}, '
+          f'layout={len(_LAYOUT_CACHE)}, char={len(_CHAR_BOXES_CACHE)}) -> {out_path}')
+    print(f'State map -> {map_path}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('plan', type=Path, help='整课规划 JSON 文件')
+    p.add_argument('output', type=Path, help='输出的 .pptx 路径')
+    p.add_argument('--state-map', type=Path, help='输出的 state-map.json 路径（默认同目录）')
+    p.add_argument('--recording', type=Path, help='录音稿路径（启用逐句覆盖门禁）')
+    p.add_argument('--transcript', type=Path, help='带标记逐字稿路径（启用【】标记去向门禁）')
+    p.add_argument('--skip-gate', action='store_true', help='跳过 Harness 渲染前门禁')
+    args = p.parse_args()
+    render_plan(args.plan, args.output, args.state_map, args.recording, args.transcript, args.skip_gate)
+
+
+if __name__ == '__main__':
+    main()

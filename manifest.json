@@ -1,0 +1,291 @@
+{
+  "skill": "classical-ppt-simple",
+  "partial": true,
+  "version": "20261214-153949-82f57d",
+  "tree_hash": "82f57d36ef9c",
+  "generated_at": "2026-12-14T15:39:49+08:00",
+  "file_count": 70,
+  "total_bytes": 4019064,
+  "files": {
+    "SKILL.md": {
+      "size": 7550,
+      "sha256": "01808e4d42910fd9e5de3968686dc94380ea6af0af844e67430dff40f68f5bd3"
+    },
+    "assets/小古文模板库/小古文模板素材.pptx": {
+      "size": 92739,
+      "sha256": "572f53a354610d937cc74d8836fe49fc0e68a0220983b936ed04e1f80577d15e"
+    },
+    "assets/小古文模板库/模板库.md": {
+      "size": 4772,
+      "sha256": "25d622bfea1205c842f2129453289382912b498f5c985b2bf6279249698c5eab"
+    },
+    "assets/小古文模板库/组件索引.json": {
+      "size": 8545,
+      "sha256": "50c2d40e6fcccd5b47f205e0333e45b658bd588dfebcf43efc5e93b9e4a470ec"
+    },
+    "assets/小古文模板库/预览/item01.png": {
+      "size": 5598,
+      "sha256": "6be944f826086f463406da30302eb55a5408798a6bb6dab67d204d1a411af994"
+    },
+    "assets/小古文模板库/预览/item02.png": {
+      "size": 62730,
+      "sha256": "89a3070ee0c2b08eafccb0bb81cb2c33f74be4067abef8a608917105a041abf7"
+    },
+    "assets/小古文模板库/预览/item03.png": {
+      "size": 9894,
+      "sha256": "a663108c0250180c0deb760bc7b1eeb9082fe453aca04699077c0e1d951f9553"
+    },
+    "assets/小古文模板库/预览/item04.png": {
+      "size": 22227,
+      "sha256": "c482fcd1407cd418079b54b7f2c67c32f26159667358a698b0b6ca9a1a81cbd0"
+    },
+    "assets/小古文模板库/预览/item05.png": {
+      "size": 24997,
+      "sha256": "ceeb1b6d94083b0363592b84329eeca47a37e3e3d719248d7f2593ed05e732f8"
+    },
+    "assets/小古文模板库/预览/item06.png": {
+      "size": 36083,
+      "sha256": "8fa37eb5ad4f0ffe7cb0cf0ae966ffa43b118cd631a0a4580fe4d9155c715347"
+    },
+    "assets/小古文模板库/预览/item07.png": {
+      "size": 15593,
+      "sha256": "8e1ca0937c3f288a2eab749ea9b6979e3ffc9602d0fdadf6fa8e42d922048dc0"
+    },
+    "assets/小古文模板库/预览/item08.png": {
+      "size": 42849,
+      "sha256": "8182360feb280d3b3df2fdfe92b9862ff62d40c18945e306ea69915f32181284"
+    },
+    "assets/小古文模板库/预览/item09.png": {
+      "size": 32716,
+      "sha256": "884d2e4c9fd87fa09c35bd9e33a243fed7a412a5f65cf4489d3b8747414b9781"
+    },
+    "assets/小古文模板库/预览/item10.png": {
+      "size": 37923,
+      "sha256": "a026f9015477d56012289c50f51f21a30e025f179db86677aade18a256da0d5d"
+    },
+    "assets/小古文模板库/预览/item11.png": {
+      "size": 10933,
+      "sha256": "ebc60755030fc17e0b2e7e1939119b177f981c7d4f5e8c472374f22e06553598"
+    },
+    "assets/小古文模板库/预览/item12.png": {
+      "size": 7799,
+      "sha256": "46d4f4f4900eff39160d688dcd8262ae3cded73ded4f0bca02e8c9945bde0375"
+    },
+    "assets/小古文模板库/预览/item13.png": {
+      "size": 14778,
+      "sha256": "4ceb6336e34da801b05e2c6ba57a607833727bab12f993c532ca8df9a7f0ad45"
+    },
+    "assets/小古文模板库/预览/item14.png": {
+      "size": 6977,
+      "sha256": "80390415a1555f1c868e23b52043aae393880c8538ba445e295a9f4bbb138411"
+    },
+    "assets/小古文模板库/预览/item15.png": {
+      "size": 13972,
+      "sha256": "d8414fcf0a19ba4ec056462583e546152f85fe7eb422863ee9a0eb8542af1aa2"
+    },
+    "assets/小古文模板库/预览/item16.png": {
+      "size": 6843,
+      "sha256": "cdc17045f455a5dc9394af754183841cf41f7ffd3fe3680d1f2aeb6a0f8c5ae6"
+    },
+    "assets/小古文模板库/预览/item17.png": {
+      "size": 13939,
+      "sha256": "ea64dc7a0e48d85f4282bda495a97b9f3e4937becdf728260ac39d88115958b6"
+    },
+    "assets/小古文模板库/预览/item18.png": {
+      "size": 5412,
+      "sha256": "51b9b90d49e61c8029e2b728f4a34f434c5e71ef380df1f1b6ca8fe4a1e8bc49"
+    },
+    "assets/小古文模板库/预览/item19.png": {
+      "size": 12581,
+      "sha256": "e328a1d204978e2432034f6eebd00cb2d431dc21499212da2fe10ce8db618da3"
+    },
+    "assets/小古文模板库/预览/item20.png": {
+      "size": 6387,
+      "sha256": "2a24a84754f993fab711c5e970f23365a344ef0a196ffb2caf0320bac1edbba1"
+    },
+    "assets/小古文模板库/预览/item21.png": {
+      "size": 7304,
+      "sha256": "dd8e7b291f7270fc5fcc49f9a7ce20c2d3d95ca82c5739146881c577ea0e9085"
+    },
+    "assets/小古文模板库/预览/item22.png": {
+      "size": 6810,
+      "sha256": "e4ea6ccb7c204253591bfa2231d78e12b15f7f3eb3af01ae83fe67e3d84906a4"
+    },
+    "assets/小古文模板库/预览/item23.png": {
+      "size": 5940,
+      "sha256": "d5c6215ea7020b31fa85011148dec8886afad8fe340a9e828c981c2dbed14ed2"
+    },
+    "assets/小古文模板库/预览/item24.png": {
+      "size": 6940,
+      "sha256": "7b0ade99795d6995bbc151cc9319ab9cbd13fc8a3c5ee5d01e3e9c3e3b3790a6"
+    },
+    "assets/小古文模板库/预览/item25.png": {
+      "size": 5789,
+      "sha256": "aee259776729ab342ad54ff1d2aa186f356dcb3365f3d3a2aab76f3380118b13"
+    },
+    "assets/小古文模板库/预览/item26.png": {
+      "size": 38464,
+      "sha256": "b202d5db971ae7b65b7a2d1a9d439501b44917615c2f5c4fc10dccd987c5f6f6"
+    },
+    "assets/小古文模板库/预览/item27.png": {
+      "size": 16444,
+      "sha256": "44ed82e68360a0f89e3f2e165a95159f6492b420397203fe60d4ef876c74d7be"
+    },
+    "assets/小古文模板库/预览/item28.png": {
+      "size": 16801,
+      "sha256": "b29b10c1432729be2c2bef855d04f15c6f86dbe5d5672d3f98b19a89ba350c60"
+    },
+    "assets/小古文模板库/预览/item29.png": {
+      "size": 10067,
+      "sha256": "88437bf3e18bb32454b19a98f4c6693703fe03b762530ca1ab094b41b5f87282"
+    },
+    "assets/小古文模板库/预览/item30.png": {
+      "size": 22543,
+      "sha256": "589ea2151b89840795a4140d3fbee2b883953944a657866f60fe05558ac0114c"
+    },
+    "assets/小古文模板库/预览/item31.png": {
+      "size": 20637,
+      "sha256": "658fc334ee0f946b34b62d81ff7cfc36cc65df0a806dd60e86cf5ba2f9e15cba"
+    },
+    "assets/小古文模板库/预览/item32.png": {
+      "size": 1498,
+      "sha256": "28d18ac0705094cfacb7d5ed78d7132896f3dd12db700acabfb486d0386143ff"
+    },
+    "assets/小古文模板库/预览/item33.png": {
+      "size": 1770,
+      "sha256": "a5c725d422790beaa9aec34748fc91201f64ca25c8f075fe442146bcab171bae"
+    },
+    "assets/小古文模板库/预览/item34.png": {
+      "size": 1686,
+      "sha256": "19d923098f480dc950bc3dfd5490b9b49104e6bbfba9e5a52eecf7f1e104ab27"
+    },
+    "assets/小古文模板库/预览/item35.png": {
+      "size": 2399,
+      "sha256": "109045f5e82dec80bf0ab4d204c9e710c16dd0c948880af59ca55cf608dc608c"
+    },
+    "assets/小古文模板库/预览/item36.png": {
+      "size": 18987,
+      "sha256": "edd06b0c1a4f80404960264b7a21457a76b735aee6ce858cac9bea8f28739984"
+    },
+    "assets/小古文模板库/预览/item37.png": {
+      "size": 8383,
+      "sha256": "864f36a03ee7aa68f0e64e460846c2268dbf18e6485f11e78d6f77c4722f23b0"
+    },
+    "assets/母版/共用替换页-一页总结示例版.pptx": {
+      "size": 2935800,
+      "sha256": "8097292abfcc4e9dda90da8dd663ab3202dbd3ed8a0fc7c82f39640d9c77fbcf"
+    },
+    "references/final-review.md": {
+      "size": 6338,
+      "sha256": "628bea1c16818ff26ad2d397fd7fb50174a131382c622e142b867d61431e7352"
+    },
+    "references/lesson-plan-schema.md": {
+      "size": 8465,
+      "sha256": "8b2bee33e840625576a39d1485b3afc06e8a555d7b386c54c977265dab5b16d2"
+    },
+    "references/rules/01-opening-reading.md": {
+      "size": 2657,
+      "sha256": "51f30750a7eed490d20f9448905c70ff06662e7de00c9155621cfd5a36f2a9ae"
+    },
+    "references/rules/02-study.md": {
+      "size": 4068,
+      "sha256": "2714a9d554b9e05dd8aa44ab8786c07e0bb00c635238c347ca8111ea1a009407"
+    },
+    "references/rules/03-appreciation.md": {
+      "size": 2712,
+      "sha256": "571ddd9ac916c60ea39bddcdf34a306c2fe4555165c270b96aeb54a7b1e71d07"
+    },
+    "references/rules/04-summary.md": {
+      "size": 1875,
+      "sha256": "b8e97fe5d822f235907407af88510c662bcd8b415e35319ffe31e12596c9f7a8"
+    },
+    "references/现行制作规范.md": {
+      "size": 9771,
+      "sha256": "49b0b050bdac8cf2c06bf969dd352c6d62b9b4a1af56c2cf5d87cfc23557f1a7"
+    },
+    "scripts/auto_update.py": {
+      "size": 17649,
+      "sha256": "f296ae8e5bf87997880c444a9ca54f242e06503557a9286be6f904a65f4b23c2"
+    },
+    "scripts/component_review.py": {
+      "size": 5175,
+      "sha256": "39b38b6cb01b383345ea148d0431f26e1ea842d044fde5f13f40e4aebbfd18b9"
+    },
+    "scripts/course_review.py": {
+      "size": 5379,
+      "sha256": "ac8dd23c8addcc7e75e8f0eab06fcc716d93f0883aa168e3892999c4471065fa"
+    },
+    "scripts/final_review.py": {
+      "size": 27559,
+      "sha256": "ee2b6053eef6ab078f2d73170a3957312b7e6dd37f69fa6e0184a36943c4e6e9"
+    },
+    "scripts/harness_gate.py": {
+      "size": 33522,
+      "sha256": "bc0bbb81d13c9dde28bafef424eb59054a1bdbb6a2630482b6660c6792a26709"
+    },
+    "scripts/lesson_source.py": {
+      "size": 19947,
+      "sha256": "0a48833d33a2c0cd84927d64dd4102e43a53d5abc1882b3ea71af8d7f1c3ea6d"
+    },
+    "scripts/native.py": {
+      "size": 1715,
+      "sha256": "c4cc42cbb9cc016389c3bc2149925bee5434524715eba1c468743cc6885467eb"
+    },
+    "scripts/ooxml_inject.py": {
+      "size": 22352,
+      "sha256": "8c870cebc5a3b2246c84012eef089fd17e6dbdf4a7d069ef8d8424d84afded87"
+    },
+    "scripts/package_skill.py": {
+      "size": 2421,
+      "sha256": "c956e088cbb57371882a31d9003342032d071404f98e2756c340c70864d64eae"
+    },
+    "scripts/read_source.py": {
+      "size": 6658,
+      "sha256": "1973f2a16df0de40a53d3404a5f69eafea99ba1fb886f685dbf4c603c5956220"
+    },
+    "scripts/reading_component.py": {
+      "size": 17492,
+      "sha256": "043c2c4a1e8199de40ff63252d2a7b03575cc81027a25b2f2fef15e552344bb6"
+    },
+    "scripts/render_lesson.py": {
+      "size": 138879,
+      "sha256": "19ce1bf0dfee259cfd22763545247a0425d5ea895c04ab5e038b3de59d5aa1d8"
+    },
+    "scripts/render_powerpoint.ps1": {
+      "size": 1217,
+      "sha256": "597f8538bf810c2d5386c53a87217ef1c3ab4c790a2fdccc0febbc63da3f15ec"
+    },
+    "scripts/rsi_helper.py": {
+      "size": 11421,
+      "sha256": "e16a8bf90e6cd3d51b4be8a729b0e1b0ea169e5ff814d4caabb1001687f5b783"
+    },
+    "scripts/setup_auto_update.ps1": {
+      "size": 3013,
+      "sha256": "27713817890d25da67e175fe0c01b1c71268344f040db528459ca432b290d18c"
+    },
+    "scripts/source_study.py": {
+      "size": 3557,
+      "sha256": "8f1b3eda5b6d454bfc0ac1d99902bbbdeddb4065cff6983c51856104993da51f"
+    },
+    "scripts/study_group.py": {
+      "size": 26036,
+      "sha256": "48bc663743c5d0cd22ad2feaf57126d68fe6c402997bac096f34e2c621302da3"
+    },
+    "tests/test_final_review.py": {
+      "size": 4725,
+      "sha256": "7212eae24f29651db277b815608b9f6afe32d4039bebdfa358a810005f41e6fc"
+    },
+    "关闭后台自动更新.bat": {
+      "size": 194,
+      "sha256": "a0f0320cd3f763da6bb4d3093d0723da85342fc7bb0426d34af714dd9bdd1898"
+    },
+    "安装与依赖.md": {
+      "size": 1985,
+      "sha256": "48f36cfe9e558b227c5bce81f2ff8b9b2113364799a52c418422c3e96c4a3ec0"
+    },
+    "开启后台自动更新.bat": {
+      "size": 183,
+      "sha256": "c098cbc0b94b18932bd27f4be354019bba4cfbcc4f70610743abccaf4e9b9ae1"
+    }
+  }
+}

@@ -1,0 +1,675 @@
+"""Harness pre-render gate: strict anti-fabrication + coverage audit for classical-ppt-simple.
+
+Hard errors block rendering whenever the plan breaks core manuscript fidelity:
+  1) Leaked 【】 production markers in speaker notes;
+  2) Dropped recording sentences (neither in notes nor explained in disposition.excluded_sentences);
+  3) Fabricated or rewritten speaker notes not grounded verbatim in the recording/transcript
+     (works BOTH with --recording and with --transcript alone!);
+  4) Fabricated callouts / structure labels / boards / prompt Q&A / translations not requested
+     by transcript 【】 cues or not grounded in the transcript.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import argparse
+import json
+import re
+import sys
+
+SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？；])')
+CLAUSE_SPLIT_RE = re.compile(r'[，。；！？、：—\-\n\r]+')
+MARKER_RE = re.compile(r'【([^】]+)】')
+PINYIN_PAREN_RE = re.compile(r'[（(][a-zA-ZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ\s/·\'’]+[）)]')
+CJK_ALNUM_RE = re.compile(r'[\u4e00-\u9fff0-9a-zA-Z]+')
+CJK_TOKEN_RE = re.compile(r'[\u4e00-\u9fff]{2,}')
+
+BOILERPLATE_MARKERS = {
+    '标题页', '全文展示页', '环节页', '答案', '扇子专场', '扇子转场',
+    '思考题页面', '互动', '交互', '环节名称',
+}
+
+CALLOUT_MARKER_KW = ('花字', '旁出', '结构', '清板书', '出字', '关键词', '标出', '提示字', '脉络')
+BOARD_MARKER_KW = (
+    '板', '板书', '卡', '人物', '道理', '主旨', '景物', '手法', '典故', '成语',
+    '句式', '译文', '句译', '答案', '结论', '要点', '点题', '作用', '特点',
+    '对比', '表格', '脉络', '清单', '备注', '释义标签',
+)
+TRANSLATION_MARKER_KW = ('译文', '翻译', '句译', '释义框', '释义标签')
+
+_GENERIC_FILLER_TOKENS = {
+    '板子', '板书', '人物', '道理', '主旨', '景物', '手法', '特点', '作用',
+    '总结', '概括', '结论', '要点', '点题', '内容', '认为', '意思', '表示',
+    '形容', '比喻', '解释', '译文', '翻译', '思考', '提问', '问题', '答案',
+    '提示', '结构', '花字', '标签', '示例', '如下',
+}
+
+
+def norm_ws(text: str) -> str:
+    return re.sub(r'\s+', '', text or '')
+
+
+def strip_pinyin_parens(text: str) -> str:
+    """Strip voice-actor pronunciation hints like （kuài） / (shuò) when comparing loose text."""
+    return PINYIN_PAREN_RE.sub('', text or '')
+
+
+def norm_cjk(text: str) -> str:
+    """Keep only CJK + ASCII alphanumerics after stripping 【】 and pinyin parens."""
+    s = (text or '').replace('\u200b', '')
+    s = MARKER_RE.sub('', s)
+    s = strip_pinyin_parens(s)
+    return ''.join(CJK_ALNUM_RE.findall(s))
+
+
+def spoken_char_count(text: str) -> int:
+    """Count effective spoken characters (excluding whitespace and pronunciation parens)."""
+    cleaned = MARKER_RE.sub('', strip_pinyin_parens((text or '').replace('\u200b', '')))
+    return len(norm_ws(cleaned))
+
+
+VISUAL_FINGERPRINT_KEYS = (
+    'type', 'section', 'title', 'author', 'citation', 'original', 'paragraphs',
+    'page_key', 'mode', 'color', 'focus', 'highlight', 'marks', 'red',
+    'definitions', 'pinyin', 'syntax', 'translation', 'inline_notes',
+    'callout', 'callouts', 'label', 'theme_tag', 'board', 'sequence_cards',
+    'table', 'headers', 'rows', 'highlight_row', 'highlight_rows',
+    'prompt_kind', 'prompt_title', 'question', 'answer',
+    'knowledge', 'takeaway', 'lower_label', 'title_note', 'focus_note',
+    'hide_title', 'reserve_bottom', 'header',
+)
+
+
+def visual_fingerprint(sl: dict) -> str:
+    payload = {k: sl.get(k) for k in VISUAL_FINGERPRINT_KEYS if sl.get(k) not in (None, '', [], {})}
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def split_recording_sentences(text: str) -> list[str]:
+    """Extract ordered spoken sentences from a markdown/text recording script."""
+    sentences = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#') or line.startswith('---') or line.startswith('>'):
+            continue
+        parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(line) if p.strip()]
+        merged = []
+        for p in parts:
+            if merged and re.fullmatch(r'[”’」』）)]+', p):
+                merged[-1] += p
+            else:
+                merged.append(p)
+        sentences.extend(merged)
+    return sentences
+
+
+def read_transcript_text(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix == '.pdf':
+        try:
+            import fitz
+        except ImportError as exc:
+            raise RuntimeError('读取 PDF 逐字稿需要安装 PyMuPDF (fitz)') from exc
+        doc = fitz.open(str(path))
+        try:
+            return '\n'.join(page.get_text('text') for page in doc)
+        finally:
+            doc.close()
+    if suffix == '.docx':
+        from zipfile import ZipFile
+        from xml.etree import ElementTree as ET
+        with ZipFile(path) as zf:
+            xml = ET.fromstring(zf.read('word/document.xml'))
+        ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+        paras = []
+        for p in xml.findall('.//w:p', ns):
+            txt = ''.join(t.text or '' for t in p.findall('.//w:t', ns))
+            if txt.strip():
+                paras.append(txt)
+        return '\n'.join(paras)
+    return path.read_text(encoding='utf-8-sig')
+
+
+def _cut_post_lesson(text: str) -> str:
+    return re.split(r'\n\s*(?:上集|中集|下集)?课后练习\b|\n\s*---\s*\n.*课后练习', text, maxsplit=1)[0]
+
+
+def extract_transcript_spoken_text(text: str) -> str:
+    """Strip 【】 cues, metadata headings, and post-lesson exercises to recover pure spoken text."""
+    main_text = _cut_post_lesson((text or '').replace('\u200b', ''))
+    kept = []
+    for raw_line in main_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(('#', '---', '```')):
+            continue
+        if re.fullmatch(r'\|[\s\-:|]+\|', line):
+            continue
+        if re.match(r'^(?:级别|范围|时长|课时|字词（|目标|说明|备注)[：:]', line):
+            continue
+        if re.fullmatch(r'第[一二三四五六七八九十]+部分[：:\s].*', line):
+            continue
+        cleaned = MARKER_RE.sub('', line).strip()
+        if cleaned:
+            kept.append(cleaned)
+    return '\n'.join(kept)
+
+
+def extract_all_raw_markers(text: str) -> list[str]:
+    """Return every 【...】 cue in the main body (excluding post-lesson exercises)."""
+    main_text = _cut_post_lesson(text or '')
+    return [m.strip() for m in MARKER_RE.findall(main_text) if m.strip()]
+
+
+def extract_transcript_markers(text: str) -> list[str]:
+    """Extract non-boilerplate 【...】 production markers from the transcript."""
+    markers = []
+    for clean in extract_all_raw_markers(text):
+        head = clean.split('：', 1)[0].split(':', 1)[0].strip()
+        if head in BOILERPLATE_MARKERS or clean in BOILERPLATE_MARKERS:
+            continue
+        markers.append(clean)
+    return markers
+
+
+def extract_transcript_tables(path: Path) -> list[dict]:
+    """Extract structured tables from PDF, DOCX, or MD/TXT manuscripts so non-【】 tables are never overlooked."""
+    suffix = path.suffix.lower()
+    tables = []
+    try:
+        if suffix == '.pdf':
+            import pymupdf
+            with pymupdf.open(str(path)) as doc:
+                for page in doc:
+                    found = page.find_tables()
+                    for t_obj in getattr(found, 'tables', []):
+                        rows = [[(c or '').replace('\n', '').strip() for c in r] for r in t_obj.extract()]
+                        rows = [r for r in rows if any(r)]
+                        if len(rows) >= 2:
+                            tables.append({'page': page.number + 1, 'rows': rows})
+        elif suffix == '.docx':
+            from read_source import docx_content
+            _, tbls = docx_content(path)
+            tables.extend(tbls)
+        else:
+            from read_source import extract_md_tables
+            tables.extend(extract_md_tables(path.read_text(encoding='utf-8-sig').splitlines()))
+    except Exception:
+        pass
+    return tables
+
+
+def _marker_has_payload(mk: str) -> tuple[bool, str]:
+    """Split a 【head：payload】 marker; also detect inline quoted payloads like 旁出花字“引出莲”."""
+    if '：' in mk:
+        _, payload = mk.split('：', 1)
+        payload = payload.strip()
+        if payload:
+            return True, payload
+    elif ':' in mk:
+        _, payload = mk.split(':', 1)
+        payload = payload.strip()
+        if payload:
+            return True, payload
+    quoted = re.findall(r'[“「"]([^”」"]+)[”」"]', mk)
+    if quoted:
+        return True, ' '.join(quoted)
+    return False, ''
+
+
+def _content_tokens(text: str) -> list[str]:
+    raw = ''.join(CJK_ALNUM_RE.findall(strip_pinyin_parens(text or '')))
+    if not raw:
+        return []
+    toks = [t for t in CJK_TOKEN_RE.findall(strip_pinyin_parens(text or '')) if t not in _GENERIC_FILLER_TOKENS]
+    if toks:
+        return toks
+    return [raw] if len(raw) >= 2 else []
+
+
+def _text_grounded_in(candidate: str, reference_cjk: str, min_ratio: float = 0.5) -> bool:
+    """Check whether a short label/callout/board text is genuinely grounded in reference_cjk."""
+    cand_cjk = norm_cjk(candidate)
+    if not cand_cjk:
+        return True
+    if cand_cjk in reference_cjk:
+        return True
+    # Also check bigrams/chunks for slight punctuation/separator differences (e.g. "雄伟壮阔 · 气象万千")
+    toks = _content_tokens(candidate)
+    if not toks:
+        return cand_cjk in reference_cjk
+    matched_chars = 0
+    total_chars = 0
+    for t in toks:
+        total_chars += len(t)
+        if t in reference_cjk:
+            matched_chars += len(t)
+        elif len(t) >= 4:
+            # Check 2-char sliding windows for long compound phrases
+            hit = sum(1 for k in range(len(t) - 1) if t[k:k + 2] in reference_cjk)
+            if hit / (len(t) - 1) >= 0.7:
+                matched_chars += len(t)
+    return total_chars > 0 and (matched_chars / total_chars) >= min_ratio
+
+
+def _notes_slide_unmatched_clauses(notes: str, ref_cjk: str) -> list[str]:
+    """Return clauses from slide notes that do NOT appear verbatim in reference spoken text."""
+    full_cjk = norm_cjk(notes)
+    if not full_cjk:
+        return []
+    if full_cjk in ref_cjk:
+        return []
+    bad = []
+    for raw_clause in CLAUSE_SPLIT_RE.split(notes):
+        c_cjk = norm_cjk(raw_clause)
+        if len(c_cjk) < 3:
+            continue
+        if c_cjk not in ref_cjk:
+            bad.append(raw_clause.strip())
+    if not bad and len(full_cjk) >= 3:
+        # Whole note had only short fragments that collectively aren't in source
+        bad.append(notes.strip())
+    return bad
+
+
+_NON_GENERIC_BOARD_MARKERS = (
+    '问题板', '思考题', '词义板', '释义板', '通假字板', '词类活用板',
+    '古今异义板', '一字多义板', '交互', '互动', '答案', '标题页', '环节页',
+)
+
+
+def _is_generic_board_cue(mk: str) -> bool:
+    if any(x in mk for x in _NON_GENERIC_BOARD_MARKERS):
+        return False
+    return any(k in mk for k in BOARD_MARKER_KW)
+
+
+def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: Path | None = None) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings) for a lesson_plan dict.
+
+    Hard errors block on true manuscript-fidelity violations:
+      1) Leaked 【】 markers in speaker notes;
+      2) Dropped recording sentences (forward check);
+      3) Fabricated / rewritten speaker notes not present in recording/transcript (reverse check);
+      4) Fabricated callouts / structure labels / boards / prompt Q&A not requested by 【】 or
+         absent from the transcript.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    slides = plan.get('slides', [])
+    disposition = plan.get('disposition', {})
+
+    # 1. Hard Gate: notes hygiene (no 【】 markers leaked into speaker notes)
+    all_notes_raw = []
+    for idx, sl in enumerate(slides, 1):
+        notes = (sl.get('notes', '') or '').replace('\u200b', '')
+        all_notes_raw.append(notes)
+        if '【' in notes or '】' in notes:
+            errors.append(f'P{idx:02d} 备注残留制作标记【】：{notes[:40]}')
+
+    concat_notes_norm = norm_ws(''.join(all_notes_raw))
+    concat_notes_loose = norm_ws(strip_pinyin_parens(''.join(all_notes_raw)))
+    concat_notes_cjk = norm_cjk(''.join(all_notes_raw))
+
+    has_rec = bool(recording_path and recording_path.is_file())
+    has_tr = bool(transcript_path and transcript_path.is_file())
+    tr_text = read_transcript_text(transcript_path) if has_tr else ''
+    tr_spoken = extract_transcript_spoken_text(tr_text) if has_tr else ''
+    rec_text = recording_path.read_text(encoding='utf-8-sig').replace('\u200b', '') if has_rec else ''
+
+    if not has_rec and not has_tr:
+        warnings.append('未传入 --recording 或 --transcript，已跳过原稿防漏与防加戏硬门禁；正式出稿请务必传入原稿路径')
+
+    # 2. Hard Gate: bidirectional spoken-notes fidelity (works with --recording OR --transcript alone!)
+    ref_spoken_text = rec_text if has_rec else tr_spoken
+    ref_label = '录音稿' if has_rec else '逐字稿'
+    if ref_spoken_text:
+        ref_cjk = norm_cjk(ref_spoken_text)
+        # 2a. Forward coverage check (recording sentences must not be silently dropped)
+        if has_rec:
+            rec_sents = split_recording_sentences(rec_text)
+            excluded_sents = {
+                norm_ws(item['text'] if isinstance(item, dict) else item): (item.get('reason', '') if isinstance(item, dict) else '')
+                for item in disposition.get('excluded_sentences', [])
+            }
+            missing = []
+            for s in rec_sents:
+                sn = norm_ws(s)
+                sn_loose = norm_ws(strip_pinyin_parens(s))
+                sn_cjk = norm_cjk(s)
+                if sn in concat_notes_norm or sn_loose in concat_notes_loose or (sn_cjk and sn_cjk in concat_notes_cjk):
+                    continue
+                if sn in excluded_sents or sn_loose in excluded_sents:
+                    reason = excluded_sents.get(sn) or excluded_sents.get(sn_loose)
+                    if not reason:
+                        errors.append(f'录音稿排除句未填写理由：{s[:36]}')
+                    continue
+                missing.append(s)
+            if missing:
+                errors.append(f'录音稿有 {len(missing)} 句话无声丢失（既未进备注也未在 disposition.excluded_sentences 说明理由）：')
+                for m in missing[:8]:
+                    errors.append(f'  - 缺失句：{m[:60]}')
+
+        # 2b. Reverse anti-fabrication check (NO invented / paraphrased speaker notes!)
+        # Combine recording + transcript spoken text as allowed verbatim pool when both are given
+        allowed_spoken_cjk = ref_cjk + (norm_cjk(tr_spoken) if (has_rec and has_tr) else '')
+        fab_notes = []
+        for idx, sl in enumerate(slides, 1):
+            notes_txt = (sl.get('notes', '') or '').replace('\u200b', '')
+            if not notes_txt.strip():
+                continue
+            unmatched = _notes_slide_unmatched_clauses(notes_txt, allowed_spoken_cjk)
+            if unmatched:
+                fab_notes.append((idx, sl.get('type', ''), unmatched))
+        if fab_notes:
+            errors.append(f'备注存在 {len(fab_notes)} 页未在{ref_label}原文中出现的内容（严禁擅自加戏、补过渡句或改写口播）：')
+            for idx, stype, bad_clauses in fab_notes[:8]:
+                errors.append(f'  - P{idx:02d} ({stype}) 稿外备注：{" / ".join(bad_clauses[:3])[:80]}')
+
+        if has_rec and len(ref_cjk) >= 40 and len(concat_notes_cjk) > int(len(ref_cjk) * 1.08) + 20:
+            errors.append(
+                f'整课备注总字数（{len(concat_notes_cjk)} 字）明显超过录音稿（{len(ref_cjk)} 字），疑似重复粘贴或擅自扩写口播'
+            )
+
+        # Gentle pacing reminder ONLY — never push AI to fabricate callouts/boards
+        for idx, sl in enumerate(slides, 1):
+            stype = sl.get('type')
+            notes_txt = sl.get('notes', '') or ''
+            slen = spoken_char_count(notes_txt)
+            if stype not in ('cover', 'fulltext', 'summary', 'section') and not sl.get('merge_reason'):
+                n_sents = len(split_recording_sentences(notes_txt))
+                if slen > 65 or n_sents >= 4:
+                    est_sec = round(slen / 4.5)
+                    warnings.append(
+                        f'P{idx:02d} ({stype}) 单页口播达 {slen} 字（{n_sents} 句，约 {est_sec} 秒），若含多个原稿分句/释词可按原稿高亮或词义拆页（严禁为切页凭空编造花字或板书）'
+                    )
+
+    # 2c. Soft Reminder: consecutive visually identical slides (never suggest inventing callouts/boards!)
+    prev_fp = None
+    for idx, sl in enumerate(slides, 1):
+        stype = sl.get('type')
+        fp = visual_fingerprint(sl)
+        if prev_fp is not None and fp == prev_fp and stype not in ('cover', 'section'):
+            warnings.append(
+                f'P{idx-1:02d} → P{idx:02d} ({stype}) 画面配置完全相同，若无原稿【】指定的新高亮/标红/词义/板书变化，请合并为同一页（严禁为切页凭空新增花字或板书）'
+            )
+        prev_fp = fp
+
+    # 2d. Soft Reminders: passage length sanity
+    fulltext_len = max(
+        (len(''.join(s.get('paragraphs', []))) for s in slides if s.get('type') == 'fulltext'),
+        default=999,
+    )
+    for idx, sl in enumerate(slides, 1):
+        stype = sl.get('type')
+        if stype == 'study_split' and len(sl.get('original', '')) > 105:
+            warnings.append(f'P{idx:02d} (study_split) 左窄框正文达 {len(sl.get("original", ""))} 字，长段讲词建议只取当前讲解句所在完整小段（≤100字，不挖空省略）')
+        if fulltext_len >= 25 and stype in ('study_split', 'study_wide', 'appreciation'):
+            body_txt = (sl.get('original', '') if stype in ('study_split', 'study_wide') else ''.join(sl.get('paragraphs', []))).strip()
+            if 0 < len(body_txt) < 20:
+                warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {len(body_txt)} 字（“{body_txt}”），请连同前后上下文组成完整自然语段再高亮/标红，不要单独放孤零零的极短句')
+
+    # 3. Hard Gate + Reminders against transcript 【】 cues (anti-fabrication for callouts/boards/Q&A/translations)
+    if has_tr:
+        raw_markers = extract_all_raw_markers(tr_text)
+        markers = extract_transcript_markers(tr_text)
+        tr_all_cjk = norm_cjk(tr_text)
+        all_markers_cjk = norm_cjk(' '.join(raw_markers))
+
+        # Partition 【】 cues into callout-authorizing vs board-authorizing cues
+        callout_specific_payloads: list[str] = []
+        callout_generic_slots = 0
+        board_specific_payloads: list[str] = []
+        board_generic_slots = 0
+        has_translation_cue = False
+
+        for mk in raw_markers:
+            has_pay, pay = _marker_has_payload(mk)
+            if any(k in mk for k in CALLOUT_MARKER_KW):
+                if has_pay:
+                    callout_specific_payloads.append(pay)
+                else:
+                    callout_generic_slots += 1
+            if any(k in mk for k in BOARD_MARKER_KW):
+                if has_pay:
+                    board_specific_payloads.append(pay)
+                elif _is_generic_board_cue(mk):
+                    board_generic_slots += 1
+            if any(k in mk for k in TRANSLATION_MARKER_KW):
+                has_translation_cue = True
+
+        callout_payload_cjk = norm_cjk(' '.join(callout_specific_payloads))
+        board_payload_cjk = norm_cjk(' '.join(board_specific_payloads))
+        # A generic board cue without payload can authorize boards whose text comes from the transcript
+        used_generic_callouts: set[str] = set()
+        used_generic_boards: set[str] = set()
+
+        fab_callouts = []
+        fab_boards = []
+        fab_prompts = []
+        fab_translations = []
+
+        for idx, sl in enumerate(slides, 1):
+            stype = sl.get('type', '')
+            # 3a. Callouts & reading structure labels
+            co_texts = []
+            if sl.get('label'):
+                co_texts.append(str(sl['label']))
+            raw_co = sl.get('callouts') or sl.get('callout')
+            if raw_co:
+                for it in (raw_co if isinstance(raw_co, list) else [raw_co]):
+                    co_texts.append(it if isinstance(it, str) else str(it.get('text', '')))
+            for ct in co_texts:
+                ct = ct.strip()
+                if not ct:
+                    continue
+                if callout_payload_cjk and _text_grounded_in(ct, callout_payload_cjk, min_ratio=0.5):
+                    continue
+                if callout_generic_slots > 0 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
+                    used_generic_callouts.add(norm_cjk(ct))
+                    if len(used_generic_callouts) <= callout_generic_slots:
+                        continue
+                fab_callouts.append((idx, stype, ct))
+
+            # 3b. Boards / focus_note / title_note / sequence_cards
+            board_entries = []
+            if sl.get('focus_note'):
+                board_entries.append(('focus_note', str(sl['focus_note'])))
+            if sl.get('title_note'):
+                tn = sl['title_note']
+                board_entries.append(('title_note', tn if isinstance(tn, str) else str(tn.get('text', ''))))
+            if sl.get('sequence_cards'):
+                sc_list = sl['sequence_cards'] if isinstance(sl['sequence_cards'], list) else [sl['sequence_cards']]
+                sc_txt = ' '.join(
+                    (c.get('title', '') + ' ' + ' '.join(str(x) for x in c.get('items', [])))
+                    for c in sc_list if isinstance(c, dict)
+                )
+                board_entries.append(('sequence_cards', sc_txt))
+            if sl.get('board'):
+                b_list = sl['board'] if isinstance(sl['board'], list) else [sl['board']]
+                for b in b_list:
+                    if not isinstance(b, dict):
+                        continue
+                    kind = b.get('kind', 'board')
+                    parts = [
+                        str(b.get(k, ''))
+                        for k in ('title', 'name', 'text', 'allusion', 'meaning', 'story', 'moral', 'body', 'question')
+                        if b.get(k)
+                    ]
+                    if b.get('items'):
+                        parts.extend(str(x) for x in b['items'])
+                    board_entries.append((kind, ' '.join(parts)))
+
+            for bkind, btxt in board_entries:
+                btxt = btxt.strip()
+                if not btxt:
+                    continue
+                # Check against specific board 【】 payloads first
+                if board_payload_cjk and _text_grounded_in(btxt, board_payload_cjk, min_ratio=0.45):
+                    continue
+                # Also allow if explicitly written inside any 【】 marker (e.g. 【清板书：...】 rendered as sequence_cards)
+                if all_markers_cjk and _text_grounded_in(btxt, all_markers_cjk, min_ratio=0.55):
+                    continue
+                # Allow if transcript has generic 【出人物板】/【出道理板】 cues AND board text is grounded in transcript
+                if board_generic_slots > 0 and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
+                    used_generic_boards.add(norm_cjk(btxt)[:24])
+                    if len(used_generic_boards) <= board_generic_slots:
+                        continue
+                fab_boards.append((idx, stype, bkind, btxt[:50]))
+
+            # 3c. Sentence translation boxes (must come from transcript, and only when requested)
+            if sl.get('translation'):
+                tt = sl['translation'] if isinstance(sl['translation'], str) else str(sl['translation'].get('text', ''))
+                if not _text_grounded_in(tt, tr_all_cjk, min_ratio=0.55):
+                    fab_translations.append((idx, stype, f'稿外译文「{tt[:40]}」'))
+                elif not has_translation_cue:
+                    fab_translations.append((idx, stype, f'逐字稿【】未要求出句译框却添加了「{tt[:40]}」'))
+
+            # 3d. Prompt question & answer must be grounded in transcript
+            if stype == 'prompt':
+                q = str(sl.get('question', '') or '').strip()
+                if q and not _text_grounded_in(q, tr_all_cjk, min_ratio=0.55):
+                    fab_prompts.append((idx, '提问', q[:50]))
+                a = str(sl.get('answer', '') or '').strip()
+                if a and not _text_grounded_in(a, tr_all_cjk, min_ratio=0.55):
+                    fab_prompts.append((idx, '答案', a[:50]))
+
+        if fab_callouts:
+            errors.append(f'发现 {len(fab_callouts)} 处逐字稿【】未要求的花字/结构标签（严禁把普通口播擅自提炼成新花字）：')
+            for idx, stype, ct in fab_callouts[:10]:
+                errors.append(f'  - P{idx:02d} ({stype}) 未指定花字：「{ct}」')
+        if fab_boards:
+            errors.append(f'发现 {len(fab_boards)} 处逐字稿【】未要求的额外板书（严禁把普通口播擅自提炼成新板书）：')
+            for idx, stype, bkind, btxt in fab_boards[:10]:
+                errors.append(f'  - P{idx:02d} ({stype}/{bkind}) 未指定板书：「{btxt}」')
+        if fab_translations:
+            errors.append(f'发现 {len(fab_translations)} 处未经原稿要求的句译框：')
+            for idx, stype, msg in fab_translations[:8]:
+                errors.append(f'  - P{idx:02d} ({stype}) {msg}')
+        if fab_prompts:
+            errors.append(f'发现 {len(fab_prompts)} 处逐字稿中不存在的提问/答案：')
+            for idx, kind_lbl, txt in fab_prompts[:8]:
+                errors.append(f'  - P{idx:02d} 稿外{kind_lbl}：「{txt}」')
+
+        # 3e. Soft Reminders: ensure transcript 【】 cues & non-bracketed tables are not overlooked
+        excluded_markers = {
+            norm_ws(item['marker'] if isinstance(item, dict) else item): (item.get('reason', '') if isinstance(item, dict) else '')
+            for item in disposition.get('excluded_markers', [])
+        }
+        all_defs, all_boards, all_callouts, all_tables = [], [], [], []
+        has_red = has_marks = has_prompt = has_table = False
+        for sl in slides:
+            for d in sl.get('definitions', []):
+                all_defs.append(d['text'] if isinstance(d, dict) else str(d))
+            if sl.get('board'):
+                all_boards.append(json.dumps(sl['board'], ensure_ascii=False))
+            if sl.get('sequence_cards'):
+                all_boards.append(json.dumps(sl['sequence_cards'], ensure_ascii=False))
+            if sl.get('callout') or sl.get('callouts'):
+                all_callouts.append(json.dumps(sl.get('callouts') or sl.get('callout'), ensure_ascii=False))
+            if sl.get('type') == 'table' or sl.get('table'):
+                has_table = True
+                all_tables.append(json.dumps(sl.get('table') or sl.get('rows', []), ensure_ascii=False))
+            if sl.get('red'):
+                has_red = True
+            if sl.get('marks') or sl.get('highlight') or sl.get('focus'):
+                has_marks = True
+            if sl.get('type') == 'prompt':
+                has_prompt = True
+        screen_blob = norm_ws(' '.join(all_defs + all_boards + all_callouts + all_tables))
+
+        for mk in markers:
+            mkn = norm_ws(mk)
+            if mkn in excluded_markers:
+                continue
+            if any(k in mk for k in ('关系图', '座位图', '结构图', '示意图', '方位图', '地图', '复现')):
+                warnings.append(f'原稿含图示指令【{mk}】：建议用原生组件/表格搭骨架或提醒人工补充微调')
+            elif any(k in mk for k in ('词义板', '清板书', '人物板', '道理板', '人物品读板', '景物板')):
+                payload = mk.split('：', 1)[1] if '：' in mk else (mk.split(':', 1)[1] if ':' in mk else '')
+                tokens = [t for t in re.findall(r'[\u4e00-\u9fff]{2,}', payload) if t not in ('认为', '意思', '板子')]
+                if tokens and not any(t in screen_blob for t in tokens):
+                    warnings.append(f'逐字稿标记【{mk}】未检出完全同字面文本，请核对是否已漏掉对应板书')
+            elif '圈画' in mk and not has_red:
+                warnings.append(f'逐字稿含【{mk}】，但整课未见标红重点字')
+            elif '高亮' in mk and not has_marks:
+                warnings.append(f'逐字稿含【{mk}】，但整课未见刷条/框选')
+            elif any(k in mk for k in ('思考题', '交互')) and not has_prompt:
+                warnings.append(f'逐字稿含【{mk}】，但整课未见 prompt 页')
+
+        src_tables = extract_transcript_tables(transcript_path)
+        if src_tables and not has_table:
+            preview = '｜'.join(src_tables[0]['rows'][0][:3]) if src_tables[0].get('rows') else '表格'
+            warnings.append(f'原稿检出 {len(src_tables)} 张表格（首表表头：{preview}），当前编排未使用原生 table 页型，建议核对是否补入')
+
+    # 4. Soft Reminder: summary headwords check
+    taught_headwords = []
+    for sl in slides:
+        if sl.get('type') == 'study_split' and sl.get('header') != '释义':
+            for d in sl.get('definitions', []):
+                dt = d['text'] if isinstance(d, dict) else str(d)
+                hw = re.split(r'[：:（(]', dt.strip(), maxsplit=1)[0].strip()
+                if hw and len(hw) <= 4 and hw not in taught_headwords:
+                    taught_headwords.append(hw)
+    summary_slides = [sl for sl in slides if sl.get('type') == 'summary']
+    if taught_headwords and summary_slides:
+        k = summary_slides[-1].get('knowledge', [])
+        k_blob = norm_ws('\n'.join(k) if isinstance(k, list) else str(k))
+        missing_hw = [hw for hw in taught_headwords if norm_ws(hw) not in k_blob]
+        if missing_hw:
+            warnings.append(f'总结页未见以下研读词头原字（若已合并归类可忽略）：{", ".join(missing_hw)}')
+
+    return errors, warnings
+
+
+def print_checklist(recording_path: Path | None, transcript_path: Path | None):
+    """Print a compact pre-flight checklist of spoken sentences, 【】 cues, and tables."""
+    out = {}
+    if recording_path and recording_path.is_file():
+        rec_raw = recording_path.read_text(encoding='utf-8-sig').replace('\u200b', '')
+        sents = split_recording_sentences(rec_raw)
+        out['recording_count'] = len(sents)
+        out['total_spoken_chars'] = sum(spoken_char_count(s) for s in sents)
+        out['fidelity_rule'] = (
+            '严格按原稿逐字切分备注（禁止补写开场白、过渡句、总结词或改写原话）；'
+            '切页只靠原稿已有的逐词标红/词义递增、分句移动高亮与【】明确要求的花字/板书/提问/表格推进，'
+            '严禁为凑切页把普通口播擅自提炼成新花字或新板书。'
+        )
+        out['recording_sentences'] = [f'{i:02d}. {s}' for i, s in enumerate(sents, 1)]
+    if transcript_path and transcript_path.is_file():
+        txt = read_transcript_text(transcript_path)
+        out['markers'] = extract_transcript_markers(txt)
+        out['tables'] = extract_transcript_tables(transcript_path)
+        if not recording_path:
+            spoken = extract_transcript_spoken_text(txt)
+            sents = split_recording_sentences(spoken)
+            out['transcript_spoken_count'] = len(sents)
+            out['fidelity_rule'] = (
+                '未提供单独录音稿，已从逐字稿提取纯口播用于双向防加戏门禁；'
+                '备注必须逐字取自逐字稿口播，花字/板书必须有【】依据，严禁擅自加戏。'
+            )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('plan', nargs='?', type=Path, help='整课规划 JSON 文件（传 --checklist 时可省略）')
+    p.add_argument('--recording', type=Path, help='录音稿路径（.md / .txt）')
+    p.add_argument('--transcript', type=Path, help='带标记逐字稿路径（.md / .txt / .pdf / .docx）')
+    p.add_argument('--checklist', action='store_true', help='仅输出原稿极简防漏清单（录音句 + 【】标记 + 表格）')
+    args = p.parse_args()
+    if args.checklist:
+        print_checklist(args.recording, args.transcript)
+        return
+    if not args.plan:
+        p.error('请提供 plan.json 路径，或使用 --checklist 输出原稿清单')
+    plan = json.loads(args.plan.read_text(encoding='utf-8-sig'))
+    errors, warnings = check_plan(plan, args.recording, args.transcript)
+    for w in warnings:
+        print(f'[提醒] {w}')
+    for e in errors:
+        print(f'[拦截] {e}')
+    if errors:
+        sys.exit(1)
+    print(f'Harness gate PASS ({len(plan.get("slides", []))} slides, {len(warnings)} warnings)')
+
+
+if __name__ == '__main__':
+    main()
