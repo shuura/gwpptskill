@@ -50,6 +50,7 @@ BASIS = {
     '知识类别': ('重要问题', '每一个类型的文言知识都有固定格式'),
     '按人物区分': ('重要问题', '一个人固定一个颜色'),
     '道理板': ('重要问题', '道理如果遮挡原文'),
+    '篇名书名号': ('用户裁定', '全文页标题统统不加书名号'),
 }
 # Pending visual/source work follows the actual page inventory. The machine never signs it off.
 MANUAL = {
@@ -235,6 +236,11 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                         val=plain(sh).strip()
                         test(i,'编辑态占位',bool(val) and val!='vv' and not val.startswith(('单击此处添加','Click to add')),f'{name(sh)}：残留默认占位框')
             if kind_=='其他':pending(i,'页序','未识别页型；须对照稿件和规范核实该页。')
+            for o in ss:
+                if name(o) in ('全文｜篇名', '品读｜篇名', '课文篇名'):
+                    t_val = plain(o).strip()
+                    has_outer_book_marks = bool(re.fullmatch(r'《[^《》]+》(?:[（(][^）)]+[）)])?', t_val))
+                    test(i, '篇名书名号', not has_outer_book_marks, f'{name(o)} 不应加外层书名号：{t_val}')
             originals=[o for o in ss if is_source(o)]
             if kind_ in ('全文','通读','释词'):
                 if len(originals)!=1:

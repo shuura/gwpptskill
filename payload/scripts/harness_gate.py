@@ -35,7 +35,7 @@ BOILERPLATE_MARKERS = {
     '思考题页面', '互动', '交互', '环节名称',
 }
 
-CALLOUT_MARKER_KW = ('花字', '旁出', '结构', '清板书', '出字', '关键词', '标出', '提示字', '脉络',
+CALLOUT_MARKER_KW = ('花字', '旁出', '结构', '出字', '关键词', '标出', '提示字', '脉络',
                      '提示', '重点', '标注', '字效')
 BOARD_MARKER_KW = (
     '板', '板书', '卡', '人物', '道理', '主旨', '景物', '手法', '典故', '成语',
@@ -491,17 +491,17 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 f'整课备注总字数（{len(concat_notes_cjk)} 字）明显超过录音稿（{len(ref_cjk)} 字），疑似重复粘贴或擅自扩写口播'
             )
 
-        # Gentle pacing reminder ONLY — never push AI to fabricate callouts/boards
+        # Gentle pacing reminder ONLY — encourage clause-level highlight cuts, never fabricate off-script content
         for idx, sl in enumerate(slides, 1):
             stype = sl.get('type')
             notes_txt = sl.get('notes', '') or ''
             slen = spoken_char_count(notes_txt)
             if stype not in ('cover', 'fulltext', 'summary', 'section') and not sl.get('merge_reason'):
                 n_sents = len(split_recording_sentences(notes_txt))
-                if slen > 65 or n_sents >= 4:
+                if slen > 35 or n_sents >= 3:
                     est_sec = round(slen / 4.5)
                     warnings.append(
-                        f'P{idx:02d} ({stype}) 单页口播达 {slen} 字（{n_sents} 句，约 {est_sec} 秒），若含多个原稿分句/释词可按原稿高亮或词义拆页（严禁为切页凭空编造花字或板书）'
+                        f'P{idx:02d} ({stype}) 单页口播达 {slen} 字（{n_sents} 句，约 {est_sec} 秒），建议按逗号/分号拆页移动高亮保持视频节奏'
                     )
 
     # 2c. Soft Reminder: consecutive visually identical slides (never suggest inventing callouts/boards!)
@@ -524,10 +524,12 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         stype = sl.get('type')
         if stype == 'study_split' and len(sl.get('original', '')) > 105:
             warnings.append(f'P{idx:02d} (study_split) 左窄框正文达 {len(sl.get("original", ""))} 字，长段讲词建议只取当前讲解句所在完整小段（≤100字，不挖空省略）')
-        if fulltext_len >= 25 and stype in ('study_split', 'study_wide', 'appreciation'):
-            body_txt = (sl.get('original', '') if stype in ('study_split', 'study_wide') else ''.join(sl.get('paragraphs', []))).strip()
-            if 0 < len(body_txt) < 20:
-                warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {len(body_txt)} 字（“{body_txt}”），请连同前后上下文组成完整自然语段再高亮/标红，不要单独放孤零零的极短句')
+        if fulltext_len >= 45 and stype in ('study_split', 'study_wide'):
+            body_txt = sl.get('original', '').strip()
+            if body_txt:
+                han_cnt = sum(1 for ch in body_txt if '\u4e00' <= ch <= '\u9fff')
+                if han_cnt < 25:
+                    warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {han_cnt} 个汉字（“{body_txt}”），语段研读禁止只放孤句，60～140字单段文请按 35～65 汉字拆成 2～3 大块，多段文按自然段入板')
 
     # 3. Hard Gate + Reminders against transcript 【】 cues (anti-fabrication for callouts/boards/Q&A/translations)
     if has_tr:
@@ -575,14 +577,20 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         board_payload_cjk = norm_cjk(' '.join(board_specific_payloads + marked))
         # A generic board cue without payload can authorize boards whose text comes from the transcript
         used_generic_callouts: set[str] = set()
+        # Unplanned callouts strictly grounded in spoken transcript are capped at 2 unique items per lesson
+        MAX_UNPLANNED_CALLOUTS = 2
+        unplanned_callouts: set[str] = set()
         # Each slot represents a board, not the number of progressive reveals on it.
         generic_boards: list[tuple[int, str, str, str]] = []
+        # Unplanned closing board in the 3rd section (品读/主题辨析) strictly grounded in spoken transcript: max 1
+        unplanned_closing_boards: list[tuple[int, str, str, str]] = []
 
         fab_callouts = []
         fab_boards = []
         fab_prompts = []
         fab_translations = []
         fab_tables = []
+        bad_reading_types = []
         cur_section = ''
 
         for idx, sl in enumerate(slides, 1):
@@ -608,6 +616,12 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if callout_generic_slots > 0 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
                     used_generic_callouts.add(norm_cjk(ct))
                     if len(used_generic_callouts) <= callout_generic_slots:
+                        continue
+                # Allow up to 2 unplanned short callouts per lesson ONLY when strictly grounded in spoken transcript
+                if len(norm_cjk(ct)) <= 12 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
+                    cn = norm_cjk(ct)
+                    if cn in unplanned_callouts or len(unplanned_callouts) < MAX_UNPLANNED_CALLOUTS:
+                        unplanned_callouts.add(cn)
                         continue
                 fab_callouts.append((idx, stype, ct))
 
@@ -655,17 +669,35 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if board_generic_slots > 0 and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
                     content = norm_cjk(btxt)
                     state = (idx, bkind, theme, content)
+                    matched_generic = False
                     for slot, (page, kind, topic, previous) in enumerate(generic_boards):
                         if kind != bkind or theme != topic:
                             continue
                         if previous == content or (page == idx - 1 and (theme or content.startswith(previous))):
                             generic_boards[slot] = state
+                            matched_generic = True
+                            break
+                    if matched_generic:
+                        continue
+                    if len(generic_boards) < board_generic_slots:
+                        generic_boards.append(state)
+                        continue
+                # Allow up to 1 unplanned closing summary board in the 3rd section (品读/主题辨析) grounded in spoken transcript
+                in_third_sec = bool(cur_section) and cur_section not in ('古文通读', '语段研读', '总结与收获')
+                if in_third_sec and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
+                    content = norm_cjk(btxt)
+                    state = (idx, bkind, theme, content)
+                    for slot, (page, kind, topic, previous) in enumerate(unplanned_closing_boards):
+                        if kind != bkind or theme != topic:
+                            continue
+                        if previous == content or (page == idx - 1 and (theme or content.startswith(previous))):
+                            unplanned_closing_boards[slot] = state
                             break
                     else:
-                        if len(generic_boards) >= board_generic_slots:
+                        if len(unplanned_closing_boards) >= 1:
                             fab_boards.append((idx, stype, bkind, btxt[:50]))
                             continue
-                        generic_boards.append(state)
+                        unplanned_closing_boards.append(state)
                     continue
                 fab_boards.append((idx, stype, bkind, btxt[:50]))
 
@@ -685,6 +717,11 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 a = str(sl.get('answer', '') or '').strip()
                 if a and not _prompt_grounded(a, tr_all_cjk):
                     fab_prompts.append((idx, '答案', a[:50]))
+
+            # 3e-reading. 古文通读环节严禁误用 appreciation（否则错用 L1 P29 品读底页并丢失通读竹叶与分级标注规则）
+            in_reading_sec = (cur_section == '古文通读' or str(sl.get('section', '')).strip() == '古文通读')
+            if stype == 'appreciation' and in_reading_sec:
+                bad_reading_types.append(idx)
 
             # 3e-pre. Tables must have explicit transcript cue or multi-row/multi-col teaching table
             if stype == 'table' or sl.get('table'):
@@ -708,9 +745,9 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if not hard_reading:
                     warnings.append(f'P{idx:02d} (table) 表格来源待核，{msg}')
         if fab_callouts and not ambiguous:
-            errors.append(f'发现 {len(fab_callouts)} 处逐字稿【】未要求的花字/结构标签（严禁把普通口播擅自提炼成新花字）：')
+            errors.append(f'发现 {len(fab_callouts)} 处违规花字/结构标签（稿外杜撰，或计划外口播提炼花字超过 2 个上限）：')
             for idx, stype, ct in fab_callouts[:10]:
-                errors.append(f'  - P{idx:02d} ({stype}) 未指定花字：「{ct}」')
+                errors.append(f'  - P{idx:02d} ({stype}) 违规花字：「{ct}」')
         if fab_boards and not ambiguous:
             errors.append(f'发现 {len(fab_boards)} 处逐字稿【】未要求的额外板书（严禁把普通口播擅自提炼成新板书）：')
             for idx, stype, bkind, btxt in fab_boards[:10]:
@@ -719,6 +756,10 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             errors.append(f'发现 {len(fab_translations)} 处未经原稿要求的句译框：')
             for idx, stype, msg in fab_translations[:8]:
                 errors.append(f'  - P{idx:02d} ({stype}) {msg}')
+        if bad_reading_types:
+            errors.append('古文通读环节严禁套用 appreciation 页型（会错用 P29 品读底页并丢失通读竹叶/分级标注），请改用 type: "reading"：')
+            for idx in bad_reading_types[:8]:
+                errors.append(f'  - P{idx:02d} (appreciation) 位于古文通读环节')
         hard_tables = [(idx, msg) for idx, hard_reading, msg in fab_tables if hard_reading or not ambiguous]
         if hard_tables:
             errors.append(f'发现 {len(hard_tables)} 处未经原稿要求的表格页：')

@@ -182,6 +182,15 @@ class GateTests(unittest.TestCase):
             ]
         }
         self.assertEqual(gate.check_plan(good_plan, transcript_path=path), ([], []))
+        misrouted_reading = {
+            'slides': [
+                {'type': 'section', 'title': '古文通读', 'notes': ''},
+                {'type': 'appreciation', 'section': '古文通读', 'paragraphs': ['黔地无驴，虎见而畏之。'],
+                 'notes': '黔地无驴，虎见而畏之。'},
+            ]
+        }
+        r_errs, _ = gate.check_plan(misrouted_reading, transcript_path=path)
+        self.assertTrue(r_errs and any('appreciation' in e and 'reading' in e for e in r_errs))
 
     def test_authorized_table_passes_and_single_col_ignored(self):
         path = self.root / 'hong.md'
@@ -252,6 +261,22 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             study.send_behind(slide, obj, SimpleNamespace(ZOrderPosition=2))
         self.assertEqual(obj.ZOrder.call_count, 1)
+
+    def test_appreciation_fulltext_bamboo_injection(self):
+        long_text = '黔无驴，有好事者船载以入。' * 12
+        plan = {
+            'level': 'L2',
+            'slides': [
+                {'type': 'fulltext', 'paragraphs': [long_text]},
+                {'type': 'appreciation', 'section': '主旨品读', 'paragraphs': [long_text]},
+                {'type': 'appreciation', 'section': '主旨品读', 'paragraphs': ['短句摘录。']},
+                {'type': 'appreciation', 'section': '主旨品读', 'paragraphs': ['短句摘录。'], 'no_frame': True},
+            ],
+        }
+        inj = render.collect_slide_injections(plan, 'L2')
+        self.assertIn(('L1', 2, 6), inj.get(2, []))
+        self.assertNotIn(('L1', 2, 6), inj.get(3, []))
+        self.assertIn(('L1', 2, 6), inj.get(4, []))
 
     def test_partial_update_locked(self):
         with tempfile.TemporaryDirectory() as tmp:

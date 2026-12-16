@@ -11,7 +11,7 @@ python scripts/render_lesson.py 工作目录/lesson_plan.json 成品.pptx --reco
 ```json
 {
   "level": "L3",
-  "title": "《鸿门宴》",
+  "title": "鸿门宴",
   "author": "西汉·司马迁",
   "book_citation": "——选自《史记·项羽本纪》",
   "lesson_citation": "——选自《鸿门宴》",

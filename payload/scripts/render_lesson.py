@@ -129,6 +129,21 @@ BOARD_KIND_MAP = {
 }
 
 
+def _clean_slide_title(title):
+    """Fulltext/reading/appreciation headings omit outer book-title marks 《》."""
+    t = normalize(title or '').strip()
+    return re.sub(r'^《([^《》]+)》((?:[（(][^）)]+[）)])?)$', r'\1\2', t)
+
+
+def _default_lesson_citation(meta):
+    if meta.get('lesson_citation'):
+        return meta['lesson_citation']
+    raw = normalize(meta.get('title', '')).strip()
+    if raw.startswith('《') and '》' in raw:
+        return f'——选自{raw}'
+    return f'——选自《{raw}》'
+
+
 def keep_ids(slide, ids):
     for sh in list(slide.Shapes):
         if sh.Id not in ids and not str(sh.Name).startswith(PRE_PREFIX):
@@ -1681,23 +1696,20 @@ def _visual_ink_right(sh):
     return left + _INK_RIGHT_CACHE[key]
 
 
-def align_citation(cite_sh, body_sh, box_left, box_width):
-    """Visually right-align '——选自《……》' to the body text's visible right ink edge (compensating for '》' trailing air)."""
+def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0):
+    """Anchor '——选自《……》' to the bottom-right inner edge of its containing board/frame."""
     mark = cite_sh.TextFrame2.TextRange
-    body_ink_r = _visual_ink_right(body_sh)
     cite_ink_r = _visual_ink_right(cite_sh)
-    cite_ink_w = cite_ink_r - mark.BoundLeft
-    box_right = box_left + box_width
-    # Snap to body's actual visible right ink edge when body is wide enough; short 1-line passages align to box right edge
-    if body_ink_r >= box_left + box_width * 0.55 and (body_ink_r - cite_ink_w) >= box_left + 12.0:
-        target_right = min(body_ink_r, box_right)
-    else:
-        target_right = box_right
+    target_right = board_left + board_width - right_pad
     shift = target_right - cite_ink_r
-    # Hard clamp: citation ink left edge must never protrude past the frame's left text margin
-    if mark.BoundLeft + shift < box_left:
-        shift = box_left - mark.BoundLeft
+    if mark.BoundLeft + shift < board_left + 16.0:
+        shift = (board_left + 16.0) - mark.BoundLeft
     cite_sh.Left += shift
+
+
+def align_citation(cite_sh, body_sh, box_left, box_width):
+    """Legacy wrapper: anchor citation to the board's right edge rather than floating with body text."""
+    align_citation_to_board(cite_sh, box_left, box_width, right_pad=0.0)
 
 
 def clean_placeholders(slide):
@@ -1861,10 +1873,12 @@ def collect_slide_injections(plan, level):
             else:
                 _add(bucket, ('M', 2, BRUSH_ID.get(color, 40)))
 
+    ft_norm = ''
     for idx, spec in enumerate(plan.get('slides', []), 1):
         stype = spec['type']
         bucket = []
         if stype == 'fulltext':
+            ft_norm = normalize('\r'.join(spec.get('paragraphs') or [])).strip()
             _add_title_note(bucket, spec.get('title_note'))
         elif stype == 'reading':
             marks_spec = resolve_reading_marks(level, spec)
@@ -1919,6 +1933,15 @@ def collect_slide_injections(plan, level):
                 _add(bucket, ('M', 3, 16))
             _add_callouts(bucket, spec.get('callout'))
         elif stype == 'appreciation':
+            app_full = '\r'.join(spec.get('paragraphs') or [])
+            app_fulltext = bool(
+                spec.get('no_frame')
+                or spec.get('reuse_fulltext')
+                or (ft_norm and len(app_full) >= 130 and normalize(app_full).strip() == ft_norm)
+                or '通读' in str(spec.get('section', '') or '')
+            )
+            if app_fulltext:
+                _add(bucket, ('L1', 2, 6))
             _add_marks(bucket, spec.get('marks', []), has_frame_proto=False)
             if spec.get('translation'):
                 _add(bucket, ('M', 8, 8))
@@ -2045,47 +2068,85 @@ class LessonRenderer:
         paragraphs = spec['paragraphs']
         full = '\r'.join(paragraphs)
         author = spec.get('author') or self.meta.get('author', '')
-        title = spec.get('title') or self.meta['title']
+        title = _clean_slide_title(spec.get('title') or self.meta['title'])
         citation = spec.get('citation') or self.meta.get('book_citation', '')
 
         n_chars = len(full)
+        n_paras = len(paragraphs)
         if n_chars <= 75:
             bx, bw = 146.0, 668.0
         elif n_chars <= 160:
             bx, bw = 122.0, 716.0
         else:
             bx, bw = 98.0, 764.0
-        top_limit = 148 if author else 128
-        max_h = 294 if author else 314
-        set_geometry(body_sh, bx, top_limit, bw, max_h)
-        for size in (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16):
-            set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
-            h = ink_height(body_sh)
-            if h <= max_h:
-                break
-        body_sh.Top = top_limit + max(0, (max_h - h) / 2)
-        body_sh.Height = min(max_h, max(48.0, h + 16.0))
 
-        # Match L1/L2 finalized proportions: title is only 2-3pt larger than body (e.g. 30pt vs 28pt)
-        title_sz = max(21, min(30, round(size + 3)))
-        author_sz = max(15.5, min(20, round(size * 0.78)))
+        # Frame usable vertical band [76, 482] (keeps title comfortably below scroll top bar when cloned to reading)
+        frame_top, frame_bot = 76.0, 482.0
+        frame_h = frame_bot - frame_top
+        max_body_h = (258.0 if author else 288.0) - (36.0 if citation else 0.0)
+        set_geometry(body_sh, bx, 148.0, bw, max_body_h)
+        chosen_size, chosen_lr, chosen_after, h = 16.0, 1.44, 6.0, max_body_h
+        for size in (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16):
+            base_after = 8.0 if (n_paras > 1 and size >= 20) else 5.0
+            set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=base_after)
+            h = ink_height(body_sh)
+            if h <= max_body_h:
+                chosen_size, chosen_lr, chosen_after = size, 1.44, base_after
+                break
+
+        # When vertical space is generous, relax line spacing & paragraph spacing instead of packing text tightly
+        title_sz = max(21, min(30, round(chosen_size + 3)))
+        author_sz = max(15.5, min(20, round(chosen_size * 0.78)))
+        title_h = title_sz + 8.0
+        author_h = (author_sz + 6.0) if author else 0.0
+        gap_ta = 8.0 if author else 0.0
+        gap_ab = 22.0 if chosen_size >= 22 else 16.0
+        cite_h = 28.0 if citation else 0.0
+        gap_bc = (22.0 if chosen_size >= 22 else 16.0) if citation else 0.0
+        non_body_h = title_h + gap_ta + author_h + gap_ab + gap_bc + cite_h
+        generous_body_cap = min(max_body_h + 24.0, frame_h - non_body_h - 44.0)
+        for cand_lr, cand_after in ((1.72, 12.0), (1.64, 10.0), (1.56, 9.0), (1.50, 8.0), (1.44, chosen_after)):
+            use_after = cand_after if n_paras > 1 else chosen_after
+            set_text_box(body_sh, full, font=BODY, size=chosen_size, line=round(chosen_size * cand_lr, 1), align=1, indent=chosen_size * 2, after=use_after)
+            cand_h = ink_height(body_sh)
+            if cand_h <= generous_body_cap:
+                chosen_lr, chosen_after, h = cand_lr, use_after, cand_h
+                break
+        else:
+            set_text_box(body_sh, full, font=BODY, size=chosen_size, line=round(chosen_size * chosen_lr, 1), align=1, indent=chosen_size * 2, after=chosen_after)
+            h = ink_height(body_sh)
+
+        # Optical horizontal ink centering inside 960pt canvas
+        ink_l, _, ink_r, _ = ink_box(body_sh)
+        shift_x = 480.0 - (ink_l + ink_r) / 2.0
+        bx = max(84.0, min(960.0 - 84.0 - bw, bx + shift_x))
+
+        # Optical vertical centering of the entire (title + author + body + citation) group at 46:54
+        group_h = non_body_h + h
+        slack = max(0.0, frame_h - group_h)
+        group_top = max(84.0, frame_top + slack * 0.46)
+
+        set_geometry(title_sh, 180.0, group_top, 600.0, title_h)
+        set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+        cur_y = group_top + title_h
         if author:
-            set_geometry(title_sh, 180, body_sh.Top - (title_sz + author_sz + 24), 600, title_sz + 12)
-            set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+            cur_y += gap_ta
             au = title_sh.Duplicate().Item(1)
             au.Name = '全文｜作者'
-            set_geometry(au, 180, body_sh.Top - (author_sz + 14), 600, author_sz + 8)
-            set_text_box(au, author, font=BODY, size=author_sz, line=round(author_sz * 1.28, 1), align=2, color=GRAY)
-        else:
-            set_geometry(title_sh, 180, body_sh.Top - (title_sz + 20), 600, title_sz + 14)
-            set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+            set_geometry(au, 180.0, cur_y, 600.0, author_h)
+            set_text_box(au, author, font=BODY, size=author_sz, line=round(author_sz * 1.24, 1), align=2, color=GRAY)
+            cur_y += author_h
+
+        body_top = cur_y + gap_ab
+        set_geometry(body_sh, bx, body_top, bw, max(48.0, h + 16.0))
 
         if citation:
             c = title_sh.Duplicate().Item(1)
             c.Name = '全文｜出处'
-            set_geometry(c, 117, 446, 730, 31)
-            set_text_box(c, citation, font=BODY, size=min(22, max(18, round(size * 0.78))), line=26, align=3, color=DARK)
-            align_citation(c, body_sh, bx, bw)
+            cite_y = min(450.0, max(body_top + h + gap_bc, 428.0))
+            set_geometry(c, 117.0, cite_y, 730.0, cite_h)
+            set_text_box(c, citation, font=BODY, size=min(22, max(18, round(chosen_size * 0.78))), line=26, align=3, color=DARK)
+            align_citation_to_board(c, 84.0, 792.0, right_pad=30.0)
 
         if spec.get('title_note'):
             place_title_note(s, material, spec['title_note'])
@@ -2099,8 +2160,11 @@ class LessonRenderer:
         frame_id = READING_FRAME_ID.get(self.level)
         keep_ids(s, {9, 6, 13, label_id} | ({frame_id} if frame_id else set()))
         by_id(s, 9).Name = '通读｜卷轴背景'
-        by_id(s, 6).Name = '全文｜竹叶'
+        bamboo = by_id(s, 6)
+        bamboo.Name = '全文｜竹叶'
         by_id(s, 13).Name = '通读｜环节横幅'
+        if bamboo.ZOrderPosition < by_id(s, 9).ZOrderPosition:
+            send_behind(s, by_id(s, 9), bamboo)
         lab = by_id(s, label_id)
         lab.Name = '通读｜结构花字'
         frame_proto = by_id(s, frame_id) if frame_id else None
@@ -2137,15 +2201,15 @@ class LessonRenderer:
             body_sh.Top = body_top + max(0, (body_max_h - h) / 2)
             body_sh.Height = min(body_max_h, max(48.0, h + 16.0))
             title_sz = max(21, min(30, round(size + 3)))
-            set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
+            set_text_box(title_sh, _clean_slide_title(spec.get('title') or self.meta['title']), font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
             if has_author:
                 au_sz = max(15.5, min(19, round(size * 0.78)))
-                t_top = max(84.0, body_sh.Top - (title_sz + au_sz + 24))
+                t_top = max(78.0, body_sh.Top - (title_sz + au_sz + 36))
                 set_geometry(title_sh, 180, t_top, 600, title_sz + 10)
-                set_geometry(au_sh, 180, t_top + title_sz + 6, 600, au_sz + 8)
-                set_text_box(au_sh, words(au_sh), font=BODY, size=au_sz, line=round(au_sz * 1.28, 1), align=2, color=GRAY)
+                set_geometry(au_sh, 180, t_top + title_sz + 10, 600, au_sz + 8)
+                set_text_box(au_sh, words(au_sh), font=BODY, size=au_sz, line=round(au_sz * 1.24, 1), align=2, color=GRAY)
             else:
-                t_top = max(88.0, body_sh.Top - (title_sz + 20))
+                t_top = max(84.0, body_sh.Top - (title_sz + 26))
                 set_geometry(title_sh, 180, t_top, 600, title_sz + 10)
             if page_key:
                 self.reading_cache[page_key] = s
@@ -2161,6 +2225,47 @@ class LessonRenderer:
                 dst_sh.Name = nm
 
         body_sh = s.Shapes.Item('全文｜原文')
+        # Keep reading title clear of the scroll top bar and dodge bottom boards when present
+        has_bottom_board, _, bottom_board_h = _detect_bottom_board(spec)
+        cloned_names = [nm for nm in ('全文｜篇名', '全文｜作者', '全文｜原文', '全文｜出处') if any(sh.Name == nm for sh in s.Shapes)]
+        if cloned_names:
+            try:
+                t_sh = s.Shapes.Item('全文｜篇名')
+                if t_sh.Top < 86.0:
+                    dy = 86.0 - t_sh.Top
+                    for nm in cloned_names:
+                        s.Shapes.Item(nm).Top += dy
+            except Exception:
+                pass
+        reading_board_y = None
+        if has_bottom_board and bottom_board_h > 0:
+            reading_board_y = min(404.0, 500.0 - bottom_board_h)
+            safe_bot = reading_board_y - 12.0
+            body_bot = ink_box(body_sh)[3]
+            cite_sh_r = None
+            try:
+                cite_sh_r = s.Shapes.Item('全文｜出处')
+            except Exception:
+                pass
+            content_bot = max(body_bot, ink_box(cite_sh_r)[3]) if cite_sh_r is not None else body_bot
+            if content_bot > safe_bot:
+                try:
+                    t_top_now = s.Shapes.Item('全文｜篇名').Top
+                except Exception:
+                    t_top_now = body_sh.Top
+                max_up = max(0.0, t_top_now - 78.0)
+                shift_up = min(max_up, content_bot - safe_bot)
+                if shift_up > 0:
+                    for nm in cloned_names:
+                        s.Shapes.Item(nm).Top -= shift_up
+                # If citation still collides with bottom board, drop citation on this reading slide so body stays clean
+                if cite_sh_r is not None and ink_box(cite_sh_r)[3] > safe_bot:
+                    cite_sh_r.Delete()
+                    cloned_names = [nm for nm in cloned_names if nm != '全文｜出处']
+                    body_bot = ink_box(body_sh)[3]
+                    if body_bot > safe_bot:
+                        reading_board_y = min(426.0, max(reading_board_y, body_bot + 10.0))
+
         marks_spec = resolve_reading_marks(self.level, spec)
         mark_prefix = '通读｜刷条｜' if self.level in ('L1', 'L2') else '通读｜结构框｜'
         rects = apply_marks(s, material, body_sh, marks_spec, prefix=mark_prefix, frame_proto=frame_proto)
@@ -2180,13 +2285,13 @@ class LessonRenderer:
         if spec.get('title_note'):
             place_title_note(s, material, spec['title_note'])
         if spec.get('focus_note'):
-            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom')
+            place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom', bottom_y=reading_board_y)
         if spec.get('theme_tag'):
             place_theme_tag(s, material, spec['theme_tag'])
         if spec.get('sequence_cards'):
-            place_sequence_cards(s, material, spec['sequence_cards'])
+            place_sequence_cards(s, material, spec['sequence_cards'], default_y=reading_board_y if reading_board_y is not None else 156.0)
         if spec.get('board'):
-            place_board(s, material, spec['board'], layout='bottom')
+            place_board(s, material, spec['board'], layout='bottom', bottom_y=reading_board_y)
         if spec.get('callout') or spec.get('callouts'):
             place_callout(s, material, spec.get('callouts') or spec.get('callout'),
                           anchor_rects=rects, blocked=group_lines(char_boxes(body_sh)), text_sh=body_sh)
@@ -2234,41 +2339,49 @@ class LessonRenderer:
         except Exception:
             pass
 
-        # Left board: breathing-room layout (frame L=116.5, T=87.8, W=391.8, H=364.4)
+        # Left board: master proportions (L=116.5, T=87.8, W=391.8, H=364.4); auto-grow downward for long passages
+        left_board = s.Shapes.Item('研读｜左板')
+        frame_l, frame_t, frame_w, base_frame_h = 116.5, 87.8, 391.8, 364.4
         orig_sh = s.Shapes.Item('研读｜原文')
         orig_text = spec['original']
         n_orig = len(orig_text)
         pad_mode = spec.get('padding') or self.meta.get('padding', 'normal')
         if n_orig <= 38:
-            sz_cands = (26, 25, 24, 22, 20)
+            sz_cands = (25, 24, 23, 22, 20)
         elif n_orig <= 75:
-            sz_cands = (24, 23, 22, 20, 18.5)
+            sz_cands = (23, 22, 21, 20, 18.5)
         elif n_orig <= 105:
-            sz_cands = (21, 20, 18.5, 17, 15.5)
+            sz_cands = (20, 19, 18, 17, 15.5)
         else:
-            sz_cands = (19, 18, 16.5, 15, 14)
+            sz_cands = (18.5, 17.5, 16.5, 15, 14)
         ox, ow, sz, actual_h = smart_left_layout(
             orig_sh, orig_text,
-            frame_left=116.5, frame_width=391.8, frame_top=87.8, frame_height=364.4,
-            top_reserve=42.0, bottom_reserve=76.0, min_side_pad=34.0,
+            frame_left=frame_l, frame_width=frame_w, frame_top=frame_t, frame_height=base_frame_h,
+            top_reserve=38.0, bottom_reserve=72.0, min_side_pad=32.0,
             max_fill_ratio=0.81 if n_orig <= 75 else 0.83,
             sz_cands=sz_cands,
-            line_ratio_fn=lambda x: 1.62 if x >= 25 else (1.50 if x >= 23 else 1.42),
+            line_ratio_fn=lambda x: 1.56 if x >= 24 else (1.48 if x >= 22 else 1.42),
             width_deltas=(0.0, -6.0),
             padding=pad_mode,
         )
-        # Optical vertical centering (slightly above geometric center: 42% top / 58% bottom)
-        cite_gap, cite_h = 16.0, 24.0
-        block_h = actual_h + cite_gap + cite_h
-        orig_top = 103.0 + max(18.0, (334.0 - block_h) * 0.42)
+        # If a long passage needs more vertical room than the default master left frame, grow frame downward
+        needed_h = actual_h + 112.0
+        frame_h = min(414.0, max(base_frame_h, needed_h))
+        if frame_h > base_frame_h + 1.0:
+            set_geometry(left_board, frame_l, frame_t, frame_w, frame_h)
+        # Citation anchored strictly to bottom-right of left board (moves down automatically if board grows)
+        cite_y = frame_t + frame_h - 60.0
+        body_band_top = frame_t + 26.0
+        body_band_h = max(actual_h, (cite_y - 12.0) - body_band_top)
+        orig_top = body_band_top + max(6.0, (body_band_h - actual_h) * 0.46)
         set_geometry(orig_sh, ox, orig_top, ow, actual_h + 8.0)
 
         # Citation at bottom-right of left board
-        cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+        cite = spec.get('citation') or _default_lesson_citation(self.meta)
         cite_sh = s.Shapes.Item('研读｜出处')
-        set_geometry(cite_sh, 155, orig_top + actual_h + cite_gap, 326, 28)
+        set_geometry(cite_sh, frame_l + 24.0, cite_y, frame_w - 60.0, 28)
         set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-        align_citation(cite_sh, orig_sh, ox, ow)
+        align_citation_to_board(cite_sh, frame_l, frame_w, right_pad=36.0)
 
         # Highlights and red words on original text
         rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
@@ -2394,19 +2507,20 @@ class LessonRenderer:
         raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(236.0, min(max_frame_h, block_h + 94.0))
         bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
         set_geometry(board, 104.7, bt, 754.4, bh)
-        white_h = bh - 32.0
-        orig_top = bt + 16.0 + max(16.0, (white_h - block_h) * 0.43)
+        cy = (bt + bh - 56.0) if show_cite else (bt + bh - 22.0)
+        body_band_top = bt + 22.0
+        body_band_h = max(actual_h, (cy - 12.0) - body_band_top)
+        orig_top = body_band_top + max(6.0, (body_band_h - actual_h) * 0.46)
         set_geometry(orig_sh, tx, orig_top, tw, actual_h + 8.0)
-        cy = orig_top + actual_h + cite_gap
 
         cite_sh = None
         if show_cite:
-            cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+            cite = spec.get('citation') or _default_lesson_citation(self.meta)
             cite_sh = orig_sh.Duplicate().Item(1)
             cite_sh.Name = '研读｜出处'
-            set_geometry(cite_sh, tx, cy, tw, 28)
+            set_geometry(cite_sh, 104.7 + 44.0, cy, 754.4 - 94.0, 28)
             set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-            align_citation(cite_sh, orig_sh, tx, tw)
+            align_citation_to_board(cite_sh, 104.7, 754.4, right_pad=50.0)
 
         rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
         apply_red(orig_sh, spec.get('red', []))
@@ -2533,6 +2647,14 @@ class LessonRenderer:
 
         if no_frame:
             board.Delete()
+            # Keep the bottom-right bamboo ornament consistent with fulltext/reading scroll slides
+            proto_bamboo = find_preinjected(s, 'L1', 2, 6)
+            if proto_bamboo is not None:
+                bl, bt_, bw, bh = geometry(proto_bamboo)
+                bamboo = proto_bamboo.Duplicate().Item(1)
+                bamboo.Name = '全文｜竹叶'
+                set_geometry(bamboo, bl, bt_, bw, bh)
+                send_behind(s, bamboo, s.Shapes.Item('品读｜横幅'))
             if fulltext_match:
                 title_sh.Delete()
                 body_sh.Delete()
@@ -2556,7 +2678,7 @@ class LessonRenderer:
                 body_max_h = 224 if needs_bottom_space else 318
             if not hide_title:
                 app_title_sz = 22 if needs_bottom_space else 24
-                set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
+                set_text_box(title_sh, _clean_slide_title(spec.get('title') or self.meta['title']), font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
             if body_max_h > 0:
                 for sz in (24, 22, 21, 20, 19, 18, 17, 16, 15, 14):
                     set_text_box(body_sh, full, font=BODY, size=sz, line=round(sz * 1.44, 1), align=1, indent=sz * 2, after=4, anchor=3 if hide_title else 1)
@@ -2569,7 +2691,7 @@ class LessonRenderer:
                 title_sh.Delete()
             else:
                 app_title_sz = 22 if needs_bottom_space else 24
-                set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
+                set_text_box(title_sh, _clean_slide_title(spec.get('title') or self.meta['title']), font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
 
             frame_l, frame_w = (96.0, 768.0) if is_long_body else (104.7, 754.4)
             max_frame_h = 268.0 if needs_bottom_space else (386.0 if is_long_body else 352.0)
@@ -2603,16 +2725,22 @@ class LessonRenderer:
                 set_geometry(title_sh, 240.0, block_top, 480.0, 32.0)
             orig_top = block_top + title_block
             set_geometry(body_sh, tx, orig_top, tw, actual_h + 8.0)
-            cite_y = orig_top + actual_h + cite_gap
+            cite_y = bt + bh - 56.0
 
         cite_sh = None
         if show_cite:
-            cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
+            cite = spec.get('citation') or _default_lesson_citation(self.meta)
             cite_sh = body_sh.Duplicate().Item(1)
             cite_sh.Name = '品读｜出处'
-            set_geometry(cite_sh, tx, cite_y, tw, 28)
-            set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-            align_citation(cite_sh, body_sh, tx, tw)
+            if frame_rect is not None:
+                fl, _, fw, _ = frame_rect
+                set_geometry(cite_sh, fl + 44.0, cite_y, fw - 94.0, 28)
+                set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
+                align_citation_to_board(cite_sh, fl, fw, right_pad=50.0)
+            else:
+                set_geometry(cite_sh, 84.0 + 30.0, cite_y, 792.0 - 60.0, 28)
+                set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
+                align_citation_to_board(cite_sh, 84.0, 792.0, right_pad=30.0)
 
         rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜')
         apply_red(body_sh, spec.get('red', []))
@@ -2971,7 +3099,10 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
 
         # Stage 2 (OOXML): pre-inject required native component prototypes directly into ZIP (~0.3s, zero clipboard)
         progress('Stage 2/3 注入原生组件')
-        injected_cnt = inject_prototypes(scratch, {'M': MATERIAL, 'S': SHARED}, slide_injections)
+        inject_sources = {'M': MATERIAL, 'S': SHARED}
+        if any(src_key == 'L1' for items in slide_injections.values() for src_key, _, _ in items):
+            inject_sources['L1'] = LEVEL_MASTERS['L1']
+        injected_cnt = inject_prototypes(scratch, inject_sources, slide_injections)
 
         progress(f'Stage 3/3 已注入 {injected_cnt} 个组件，开始排版')
         # Stage 3 (COM): lay out text, marks, and boards in-place with zero Copy()/Paste()
