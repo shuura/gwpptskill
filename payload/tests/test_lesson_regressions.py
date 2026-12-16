@@ -155,6 +155,54 @@ class GateTests(unittest.TestCase):
         slides.append({'board': {'kind': 'person', 'text': '另一个主题'}})
         self.assertTrue(gate.check_plan({'slides': slides}, transcript_path=path)[0])
 
+    def test_reading_table_blocked_and_label_counted(self):
+        path = self.root / 'qian.md'
+        path.write_text(
+            '| 情节 | 原文 |\n|---|---|\n| 驴入黔 | 船载以入 |\n| 虎见畏 | 以为神 |\n\n'
+            '【标题页】欢迎来到课堂。\n'
+            '【环节名称：古文通读】\n'
+            '【清板书：驴入黔 → 虎见畏】黔地无驴，虎见而畏之。',
+            encoding='utf8',
+        )
+        self.assertEqual(gate.extract_transcript_tables(path), [])
+        bad_plan = {
+            'slides': [
+                {'type': 'section', 'title': '古文通读', 'notes': ''},
+                {'type': 'table', 'section': '古文通读', 'headers': ['情节', '原文'],
+                 'rows': [['驴入黔', '船载以入']], 'notes': '黔地无驴，虎见而畏之。'},
+            ]
+        }
+        errs, _ = gate.check_plan(bad_plan, transcript_path=path)
+        self.assertTrue(errs and any('古文通读' in e for e in errs))
+        good_plan = {
+            'slides': [
+                {'type': 'section', 'title': '古文通读', 'notes': ''},
+                {'type': 'reading', 'label': '驴入黔', 'notes': '黔地无驴，'},
+                {'type': 'reading', 'label': '虎见畏', 'notes': '虎见而畏之。'},
+            ]
+        }
+        self.assertEqual(gate.check_plan(good_plan, transcript_path=path), ([], []))
+
+    def test_authorized_table_passes_and_single_col_ignored(self):
+        path = self.root / 'hong.md'
+        path.write_text(
+            '【标题页】今天读鸿门宴。\n'
+            '| 范围：第一段 |\n|---|\n| 原文句一 |\n'
+            '故事分成三部分。【逐行出表格】\n'
+            '| 阶段 | 概括 |\n|---|---|\n| 宴前 | 化解危机 |\n| 宴中 | 斗智斗勇 |\n',
+            encoding='utf8',
+        )
+        tbls = gate.extract_transcript_tables(path)
+        self.assertEqual(len(tbls), 1)
+        self.assertEqual(tbls[0]['rows'][0], ['阶段', '概括'])
+        plan = {
+            'slides': [
+                {'type': 'table', 'section': '古文通读', 'headers': ['阶段', '概括'],
+                 'rows': [['宴前', '化解危机'], ['宴中', '斗智斗勇']], 'notes': '故事分成三部分。'},
+            ]
+        }
+        self.assertEqual(gate.check_plan(plan, transcript_path=path)[0], [])
+
 
 class RuntimeTests(unittest.TestCase):
     def test_utf16(self):

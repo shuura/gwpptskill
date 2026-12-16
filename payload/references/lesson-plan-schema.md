@@ -33,7 +33,7 @@ python scripts/render_lesson.py 工作目录/lesson_plan.json 成品.pptx --reco
 | `study_wide` | 语段研读·居中宽板 | `original`、`marks` 或 `highlight`、`red`、可选 `inline_notes`、可选 `translation`（`item11`）、可选 `theme_tag`（`item12..25`）、可选 `board`、可选 `callout`、`notes` |
 | `prompt` | 思考/交互页 | `section`、`prompt_kind`（默认 `"think"`/`"interactive"` 统一调圆角浅绿横条 `item03`；仅 `"reading_task"` 调 `item04` 朗读任务板）、`question`、可选 `prompt_title`、可选 `answer`（`item02` 揭晓板）、`notes` |
 | `appreciation` | 第三环节·全文品读 | `section`、`paragraphs`、可选 `hide_title`、`marks`（遇到 `……` 自动切分跳过不涂省略号）、可选 `inline_notes`、可选 `theme_tag`、可选 `board`（支持全部板类组件；有底部板书时引擎自动整组垂直居中，无底板页自然居中偏上不留空底）、可选 `callout`、`notes` |
-| `table` | **原生可编辑表格页**（对比表、人物行为表、宴前宴中宴后梳理等） | `section`、`headers`（可选表头数组）、`rows`（二维单元格数组）、可选 `highlight_row`/`highlight_rows`（1 起算高亮行）、可选 `theme_tag`、可选底部 `board`、可选 `callout`、`notes` |
+| `table` | **原生可编辑表格页**（仅当逐字稿正文明确写有 `【逐行出表格】`/`【复现表格】`/`【表格】` 或正文讲解处嵌有多行多列教学对比表时使用；古文通读的故事脉络/结构层次严禁用 `table`，一律改用 `reading.label` 黄色结构花字） | `section`、`headers`（可选表头数组）、`rows`（二维单元格数组）、可选 `highlight_row`/`highlight_rows`（1 起算高亮行）、可选 `theme_tag`、可选底部 `board`、可选 `callout`、`notes` |
 | `board` | **独立原生组件页**（单独居中展示典故寓意板、成语板、序列卡、多人物板等） | `section`、`board`（支持单个组件或组件数组堆叠）或 `sequence_cards`（`item26`）、可选 `theme_tag`、可选 `callout`、`notes` |
 | `summary` | 唯一一页总结正文 | `knowledge`（词条数组）、`takeaway`（一句话品读收获）、可选 `upper_label`/`lower_label`、可选 `columns`/`divider_x`/`divider_y`/`label_size`（默认全自动动态平衡）、`notes` |
 

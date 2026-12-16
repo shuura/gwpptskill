@@ -45,6 +45,7 @@ BOARD_MARKER_KW = (
     '作者', '词条', '释义', '解释', '思考', '问题', '名句', '赏析', '字词',
 )
 TRANSLATION_MARKER_KW = ('译文', '翻译', '句译', '释义框', '释义标签', '整句意思', '白话', '句意')
+TABLE_MARKER_KW = ('表格', '对比表', '梳理表', '逐行出表', '复现表', '出表')
 
 _GENERIC_FILLER_TOKENS = {
     '板子', '板书', '人物', '道理', '主旨', '景物', '手法', '特点', '作用',
@@ -233,28 +234,75 @@ def extract_transcript_markers(text: str) -> list[str]:
     return markers
 
 
+_META_TABLE_CELL_RE = re.compile(r'^(?:级别|范围|时长|课时|字词|目标|说明|备注|课题|篇名|作者)[：:]?$')
+
+
+def _is_real_teaching_table(rows: list[list[str]]) -> bool:
+    """Require >=2 rows and >=2 columns, excluding 1x1 framed quote/metadata boxes."""
+    if not rows or len(rows) < 2:
+        return False
+    max_cols = max((len([c for c in r if str(c).strip()]) for r in rows), default=0)
+    if max_cols < 2:
+        return False
+    first_col = [str(r[0]).strip() for r in rows if r and str(r[0]).strip()]
+    if first_col and all(_META_TABLE_CELL_RE.fullmatch(c) for c in first_col):
+        return False
+    return True
+
+
+def _lesson_body_slice(text: str) -> str:
+    """Return transcript body between 【标题页】/【全文展示页】 and 课后练习 when present."""
+    main = _cut_post_lesson(text or '')
+    m = re.search(r'【(?:标题页|全文展示页)】', main)
+    return main[m.start():] if m else main
+
+
 def extract_transcript_tables(path: Path) -> list[dict]:
-    """Extract structured tables from PDF, DOCX, or MD/TXT manuscripts so non-【】 tables are never overlooked."""
+    """Extract genuine multi-row, multi-column teaching tables from transcript body (excluding 1x1 frames & pre-lesson headers)."""
     suffix = path.suffix.lower()
     tables = []
     try:
         if suffix == '.pdf':
             import pymupdf
             with pymupdf.open(str(path)) as doc:
+                post_hit = False
                 for page in doc:
+                    page_txt = page.get_text('text') or ''
+                    if re.search(r'(?:^|\n)\s*(?:上集|中集|下集)?课后练习\b', page_txt):
+                        post_hit = True
+                    if post_hit:
+                        break
                     found = page.find_tables()
                     for t_obj in getattr(found, 'tables', []):
                         rows = [[(c or '').replace('\n', '').strip() for c in r] for r in t_obj.extract()]
                         rows = [r for r in rows if any(r)]
-                        if len(rows) >= 2:
+                        if _is_real_teaching_table(rows):
                             tables.append({'page': page.number + 1, 'rows': rows})
         elif suffix == '.docx':
             from read_source import docx_content
-            _, tbls = docx_content(path)
-            tables.extend(tbls)
+            paras, tbls = docx_content(path)
+            start_idx = next(
+                (i for i, (ptxt, _) in enumerate(paras) if '【标题页】' in ptxt or '【全文展示页】' in ptxt),
+                0,
+            )
+            end_idx = next(
+                (i for i, (ptxt, _) in enumerate(paras) if re.match(r'^\s*(?:上集|中集|下集)?课后练习\b', ptxt)),
+                len(paras) + 1,
+            )
+            for t in tbls:
+                after_m = re.fullmatch(r'p(\d+)', str(t.get('after_paragraph', '')))
+                after_i = int(after_m.group(1)) if after_m else start_idx
+                if after_i < start_idx or after_i >= end_idx:
+                    continue
+                rows = t.get('rows', [])
+                if _is_real_teaching_table(rows):
+                    tables.append(t)
         else:
             from read_source import extract_md_tables
-            tables.extend(extract_md_tables(path.read_text(encoding='utf-8-sig').splitlines()))
+            body = _lesson_body_slice(path.read_text(encoding='utf-8-sig'))
+            for t in extract_md_tables(body.splitlines()):
+                if _is_real_teaching_table(t.get('rows', [])):
+                    tables.append(t)
     except Exception:
         pass
     return tables
@@ -503,6 +551,8 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         board_specific_payloads: list[str] = []
         board_generic_slots = 0
         has_translation_cue = False
+        has_table_cue = False
+        src_tables = extract_transcript_tables(transcript_path)
 
         for mk in raw_markers:
             has_pay, pay = _marker_has_payload(mk)
@@ -518,6 +568,8 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     board_generic_slots += 1
             if any(k in mk for k in TRANSLATION_MARKER_KW):
                 has_translation_cue = True
+            if any(k in mk for k in TABLE_MARKER_KW):
+                has_table_cue = True
 
         callout_payload_cjk = norm_cjk(' '.join(callout_specific_payloads + marked))
         board_payload_cjk = norm_cjk(' '.join(board_specific_payloads + marked))
@@ -530,9 +582,15 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         fab_boards = []
         fab_prompts = []
         fab_translations = []
+        fab_tables = []
+        cur_section = ''
 
         for idx, sl in enumerate(slides, 1):
             stype = sl.get('type', '')
+            if stype == 'section':
+                cur_section = str(sl.get('title', '') or '').strip()
+            elif sl.get('section'):
+                cur_section = str(sl.get('section', '') or '').strip()
             # 3a. Callouts & reading structure labels
             co_texts = []
             if sl.get('label'):
@@ -628,6 +686,17 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if a and not _prompt_grounded(a, tr_all_cjk):
                     fab_prompts.append((idx, '答案', a[:50]))
 
+            # 3e-pre. Tables must have explicit transcript cue or multi-row/multi-col teaching table
+            if stype == 'table' or sl.get('table'):
+                tbl_obj = sl.get('table') if isinstance(sl.get('table'), dict) else sl
+                hdr = tbl_obj.get('headers') or (tbl_obj.get('rows')[0] if tbl_obj.get('rows') else [])
+                preview = '｜'.join(str(x) for x in hdr[:3])[:36] if hdr else '表格'
+                in_reading = (cur_section == '古文通读' or str(sl.get('section', '')).strip() == '古文通读')
+                if in_reading and not has_table_cue and not src_tables:
+                    fab_tables.append((idx, True, f'古文通读未要求出表却使用了表格「{preview}」（情节/结构脉络请改在 reading 页用黄色结构花字 label 配合原文高亮）'))
+                elif not has_table_cue and not src_tables:
+                    fab_tables.append((idx, False, f'逐字稿正文既无【表格/对比表】指令也无多行多列教学表格却添加了表格「{preview}」'))
+
         if ambiguous:
             for idx, stype, ct in fab_callouts:
                 warnings.append(f'P{idx:02d} ({stype}) 花字来源待核「{ct}」，请对照原稿颜色或方括号标记')
@@ -635,6 +704,9 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 warnings.append(f'P{idx:02d} ({stype}/{kind}) 板书来源待核「{txt}」，请对照原稿颜色或方括号标记')
             for idx, stype, msg in fab_translations:
                 warnings.append(f'P{idx:02d} ({stype}) 句译来源待核，{msg}，请对照原稿颜色或方括号标记')
+            for idx, hard_reading, msg in fab_tables:
+                if not hard_reading:
+                    warnings.append(f'P{idx:02d} (table) 表格来源待核，{msg}')
         if fab_callouts and not ambiguous:
             errors.append(f'发现 {len(fab_callouts)} 处逐字稿【】未要求的花字/结构标签（严禁把普通口播擅自提炼成新花字）：')
             for idx, stype, ct in fab_callouts[:10]:
@@ -647,6 +719,11 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             errors.append(f'发现 {len(fab_translations)} 处未经原稿要求的句译框：')
             for idx, stype, msg in fab_translations[:8]:
                 errors.append(f'  - P{idx:02d} ({stype}) {msg}')
+        hard_tables = [(idx, msg) for idx, hard_reading, msg in fab_tables if hard_reading or not ambiguous]
+        if hard_tables:
+            errors.append(f'发现 {len(hard_tables)} 处未经原稿要求的表格页：')
+            for idx, msg in hard_tables[:8]:
+                errors.append(f'  - P{idx:02d} (table) {msg}')
         if fab_prompts:
             errors.append(f'发现 {len(fab_prompts)} 处逐字稿中不存在的提问/答案：')
             for idx, kind_lbl, txt in fab_prompts[:8]:
@@ -666,6 +743,8 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 all_boards.append(json.dumps(sl['board'], ensure_ascii=False))
             if sl.get('sequence_cards'):
                 all_boards.append(json.dumps(sl['sequence_cards'], ensure_ascii=False))
+            if sl.get('label'):
+                all_callouts.append(str(sl['label']))
             if sl.get('callout') or sl.get('callouts'):
                 all_callouts.append(json.dumps(sl.get('callouts') or sl.get('callout'), ensure_ascii=False))
             if sl.get('type') == 'table' or sl.get('table'):
@@ -697,7 +776,6 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             elif any(k in mk for k in ('思考题', '交互')) and not has_prompt:
                 warnings.append(f'逐字稿含【{mk}】，但整课未见 prompt 页')
 
-        src_tables = extract_transcript_tables(transcript_path)
         if src_tables and not has_table:
             preview = '｜'.join(src_tables[0]['rows'][0][:3]) if src_tables[0].get('rows') else '表格'
             warnings.append(f'原稿检出 {len(src_tables)} 张表格（首表表头：{preview}），当前编排未使用原生 table 页型，建议核对是否补入')

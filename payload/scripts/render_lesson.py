@@ -1221,6 +1221,51 @@ def _center_framed_scroll(bh, max_frame_h, bottom_board_h=0.0):
     return bh, bt, None
 
 
+def _style_question_bar(q, text, *, size=None):
+    """Enforce item03's native typography (江城圆体 500W, bold, #B4987A, 2pt spacing, 9pt white glow)."""
+    try:
+        q.AutoShapeType = 5  # msoShapeRoundedRectangle
+    except Exception:
+        pass
+    q_txt = normalize(text)
+    if size is None:
+        q_lines = max(1, math.ceil(len(q_txt) / 23))
+        size = 24 if q_lines == 1 else (22 if q_lines == 2 else 20)
+    for leaf in walk_text_shapes(q):
+        try:
+            leaf.TextFrame.TextRange.Text = q_txt
+        except Exception:
+            leaf.TextFrame2.TextRange.Text = q_txt
+        tf = leaf.TextFrame2
+        tf.WordWrap = -1
+        tf.AutoSize = 0
+        tf.VerticalAnchor = 3
+        tf.MarginLeft = tf.MarginRight = 24
+        tf.MarginTop = tf.MarginBottom = 6
+        tr = tf.TextRange
+        f = tr.Font
+        f.Name = f.NameFarEast = f.NameAscii = DEFINITION_FACE
+        try:
+            f.NameOther = DEFINITION_FACE
+        except Exception:
+            pass
+        f.Bold = -1
+        f.Size = size
+        f.Spacing = 2.0
+        f.Fill.ForeColor.RGB = 0x7A98B4  # BGR for #B4987A
+        try:
+            f.Glow.Radius = 9.0
+            f.Glow.Color.RGB = 0xFFFFFF
+            f.Glow.Transparency = 0.0
+        except Exception:
+            pass
+        tr.ParagraphFormat.Alignment = 2
+        tr.ParagraphFormat.LineRuleWithin = 0
+        tr.ParagraphFormat.SpaceWithin = round(size * 1.40, 1)
+        apply_pinyin_fonts(leaf, base_font=DEFINITION_FACE)
+        break
+
+
 def place_board(slide, material, b, layout='bottom', bottom_y=None):
     """Unified dispatcher for all 11 template boards (item01..item11) + item26 sequence cards.
     layout: 'bottom' (under fulltext/table) or 'center' (main focal point on slide).
@@ -1316,9 +1361,10 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         # item03 = P4 ID 15 (提问横条)
         q = clone_preinjected(slide, 'M', 4, 15, fallback_deck=material, fallback_paste=paste)
         q.Name = '板子｜提问横条'
-        set_group_text(q, b.get('question') or b.get('text', ''))
+        q_txt = b.get('question') or b.get('text', '')
         cy = _by(378.0, 62.0) if is_bottom else 228.0
         set_geometry(q, 130.0, cy, 700.0, 62.0)
+        _style_question_bar(q, q_txt)
 
     elif btype == 'reading_task':
         # item04 = P4 ID 14 (朗读任务板 / 思考板)
@@ -2399,31 +2445,13 @@ class LessonRenderer:
         if kind != 'reading_task':
             q = clone_preinjected(s, 'M', 4, 15, fallback_deck=material, fallback_paste=paste)
             q.Name = '交互｜提问横条'
-            try:
-                q.AutoShapeType = 5  # msoShapeRoundedRectangle
-            except Exception:
-                pass
             q_txt = normalize(spec['question'])
             q_lines = max(1, math.ceil(len(q_txt) / 23))
             qh = 64.0 if q_lines == 1 else (96.0 if q_lines == 2 else 128.0)
             qy = (142.0 if spec.get('answer') else (268.0 - qh / 2))
             set_geometry(q, 110.0, qy, 740.0, qh)
-            qsz = 26 if q_lines == 1 else (23 if q_lines == 2 else 20)
-            # Preserve item03's native brown-text + white-glow aesthetic; only update text, size and centered padding
-            for leaf in walk_text_shapes(q):
-                tf = leaf.TextFrame2
-                tf.WordWrap = -1
-                tf.AutoSize = 0
-                tf.VerticalAnchor = 3
-                tf.MarginLeft = tf.MarginRight = 24
-                tf.MarginTop = tf.MarginBottom = 6
-                tr = tf.TextRange
-                tr.Text = q_txt
-                tr.Font.Size = qsz
-                tr.ParagraphFormat.Alignment = 2
-                tr.ParagraphFormat.LineRuleWithin = 0
-                tr.ParagraphFormat.SpaceWithin = round(qsz * 1.40, 1)
-                break
+            qsz = 24 if q_lines == 1 else (22 if q_lines == 2 else 20)
+            _style_question_bar(q, q_txt, size=qsz)
         else:
             q = clone_preinjected(s, 'M', 4, 14, fallback_deck=material, fallback_paste=paste)
             q.Name = '交互｜思考板'

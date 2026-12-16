@@ -25,7 +25,7 @@ description: 小古文 PPT 简版：从带画面标记的逐字稿出发，按�
 
 1. **薄核心规范（每次必读）**：读 [现行制作规范.md](references/现行制作规范.md)，规划各环节时只按需读对应薄卡（[01](references/rules/01-opening-reading.md) / [02](references/rules/02-study.md) / [03](references/rules/03-appreciation.md) / [04](references/rules/04-summary.md)）。
 2. **同级真课范例“先抽看 1 篇再动手”**：定级（L1/L2/L3）后，用 `python scripts/rsi_helper.py peer-example --level L3 --keyword 篇名关键词` 优先从工作区 `训练集/定稿ppt/`（或回退 `最新更多范例/`）抽 1 篇同级定稿 PPTX 的结构参考卡（看真实切页节奏、表格页与板书落位），不把几十页全量塞进上下文。
-3. **37 件原生组件库 + 原生表格直调**：对照 [整课规划协议](references/lesson-plan-schema.md) 与 [模板库索引](assets/小古文模板库/模板库.md) 直接按编号（`item01`–`item37`）或语义名调用；原稿有对比表/梳理表时直接用 `type: "table"` 生成原生可编辑表格。
+3. **37 件原生组件库 + 原生表格直调**：对照 [整课规划协议](references/lesson-plan-schema.md) 与 [模板库索引](assets/小古文模板库/模板库.md) 直接按编号（`item01`–`item37`）或语义名调用；仅当原稿正文明确要求出表或正文嵌有多行多列对比表时才用 `type: "table"` 生成原生可编辑表格，古文通读的结构/情节脉络一律留在全文卷轴上用 `reading.label` 黄色结构花字，严禁改做成大表格。
 4. **`archive/` 历史教研库按需查字典**：平时常规课不加载 `archive/`；仅当遇到特殊元素（如表格、座位图、人物关系图、特殊典故板）或做课后复盘时，运行 `python scripts/rsi_helper.py archive-lookup 关键词` 查阅历史教研口径。
 
 ---

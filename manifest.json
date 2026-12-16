@@ -1,15 +1,15 @@
 {
   "skill": "classical-ppt-simple",
   "partial": true,
-  "version": "20261216-122208-b4eb0f",
-  "tree_hash": "b4eb0f4767e3",
-  "generated_at": "2026-12-16T12:22:08+08:00",
+  "version": "20261216-135250-71ba89",
+  "tree_hash": "71ba89dad763",
+  "generated_at": "2026-12-16T13:52:50+08:00",
   "file_count": 71,
-  "total_bytes": 4042376,
+  "total_bytes": 4050679,
   "files": {
     "SKILL.md": {
-      "size": 8303,
-      "sha256": "4348eaeb7799cf5ee3636d33dd913e7d893934f5aad8b368eb68262465b445bd"
+      "size": 8473,
+      "sha256": "13ffc3656d3c92361e1f4e9bebc643065c7427c5090ae25436b3f85497eac082"
     },
     "assets/小古文模板库/小古文模板素材.pptx": {
       "size": 92739,
@@ -180,12 +180,12 @@
       "sha256": "c82750ac6c46351f711aaac3a8e45af97999f6240ca78bfa5573b38cefd6fa95"
     },
     "references/lesson-plan-schema.md": {
-      "size": 8465,
-      "sha256": "8b2bee33e840625576a39d1485b3afc06e8a555d7b386c54c977265dab5b16d2"
+      "size": 8672,
+      "sha256": "a6c0e2e023bba38ba6679dbfd87c3ee40d5e955e2b895af5c62f10a355a88448"
     },
     "references/rules/01-opening-reading.md": {
-      "size": 2657,
-      "sha256": "51f30750a7eed490d20f9448905c70ff06662e7de00c9155621cfd5a36f2a9ae"
+      "size": 3019,
+      "sha256": "24da4449700e4d9ab57ff88a2c738de89e8512480365ec712e41517d185a81a3"
     },
     "references/rules/02-study.md": {
       "size": 4068,
@@ -200,8 +200,8 @@
       "sha256": "b8e97fe5d822f235907407af88510c662bcd8b415e35319ffe31e12596c9f7a8"
     },
     "references/现行制作规范.md": {
-      "size": 9771,
-      "sha256": "49b0b050bdac8cf2c06bf969dd352c6d62b9b4a1af56c2cf5d87cfc23557f1a7"
+      "size": 9877,
+      "sha256": "2d4f7ce17af1d7a4c361448b39238655d620aa320d9e35c7ddc8bd773bb00eaa"
     },
     "scripts/auto_update.py": {
       "size": 17641,
@@ -220,8 +220,8 @@
       "sha256": "ee2b6053eef6ab078f2d73170a3957312b7e6dd37f69fa6e0184a36943c4e6e9"
     },
     "scripts/harness_gate.py": {
-      "size": 39726,
-      "sha256": "9b6f414e0d6276b468154f8f876c2e3b9bd6018c9a7a7444074d8fd718dd5df1"
+      "size": 44033,
+      "sha256": "1274d529130a9692cb13819a4a6f0577aac184db8be7b77676e6067b6c736d3c"
     },
     "scripts/lesson_source.py": {
       "size": 19947,
@@ -248,8 +248,8 @@
       "sha256": "0b4b152069b4ad5a0fa3273da027806486247b8f5313f9c5230900cde3368850"
     },
     "scripts/render_lesson.py": {
-      "size": 140324,
-      "sha256": "153c12f25c3722aa1b845ae2f6f520ba1f1144806e791b459bc546563d32e051"
+      "size": 141093,
+      "sha256": "4cb4fbc67d6829edda05d730d8f09c701105b6f9c3f0e7a3bc631b395c84ce80"
     },
     "scripts/render_powerpoint.ps1": {
       "size": 1539,
@@ -276,8 +276,8 @@
       "sha256": "7212eae24f29651db277b815608b9f6afe32d4039bebdfa358a810005f41e6fc"
     },
     "tests/test_lesson_regressions.py": {
-      "size": 12804,
-      "sha256": "49d73dc4d65f07a9f968470ac156b16a782a17fb2d52603d86a208e2175261ed"
+      "size": 15186,
+      "sha256": "652cf873611a6ac8362312c1268b43c294e64c37ac030cb52ab07ef175943119"
     },
     "关闭后台自动更新.bat": {
       "size": 194,
