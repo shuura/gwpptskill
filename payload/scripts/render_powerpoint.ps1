@@ -7,7 +7,12 @@ $outputPath=[IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 $powerpoint=New-Object -ComObject PowerPoint.Application
 $deck=$null
+$previousAlerts=$null
 try {
+    try {
+        $previousAlerts=$powerpoint.DisplayAlerts
+        $powerpoint.DisplayAlerts=1  # ppAlertsNone
+    } catch { Write-Verbose $_ }
     # Read-only, no visible document window. Do not touch other open decks.
     $deck=$powerpoint.Presentations.Open($sourcePath,-1,0,0)
     for($index=1;$index -le $deck.Slides.Count;$index++){
@@ -16,7 +21,13 @@ try {
     }
     Write-Output ('Rendered {0} slides' -f $deck.Slides.Count)
 } finally {
-    if($null -ne $deck){$deck.Close();[void][Runtime.InteropServices.Marshal]::ReleaseComObject($deck)}
-    # Leave the shared PowerPoint application and unrelated presentations running.
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($powerpoint)
+    try {
+        if($null -ne $deck){$deck.Close();[void][Runtime.InteropServices.Marshal]::ReleaseComObject($deck)}
+    } finally {
+        if($null -ne $previousAlerts){
+            try { $powerpoint.DisplayAlerts=$previousAlerts } catch { Write-Verbose $_ }
+        }
+        # Leave unrelated presentations running.
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($powerpoint)
+    }
 }

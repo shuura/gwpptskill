@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 from native import by_id, next_state, page_from, put_notes, saved_copy
-from study_group import (MASTERS, MATERIAL, char_span, characters, fields, geometry,
+from study_group import (quiet_powerpoint, send_behind, MASTERS, MATERIAL, char_span, characters, fields, geometry,
                          locate, normalize, paste, require, set_geometry, string, words)
 from course_review import check as check_placeholders
 
@@ -224,7 +224,7 @@ def append_reading(deck,material,bound,level='L1'):
             if isframe:o.Fill.Visible=0
             o.Name=(FRAME if isframe else BRUSH)+str(n)
             set_geometry(o,*bounds)
-            while o.ZOrderPosition>s.Shapes.Item(BODY).ZOrderPosition:o.ZOrder(3)
+            send_behind(s, o, s.Shapes.Item(BODY))
         lab=s.Shapes.Item(LABEL)
         if state['label'] is None:lab.Delete()
         else:label_at(lab,state,rects,blocked)
@@ -308,8 +308,12 @@ def main():
     a=p.parse_args();m=master(a.level)
     from lesson_source import resolve_reading
     bound=resolve_reading(a.source,a.recording,json.loads(a.refs.read_text('utf-8-sig')))
-    from win32com.client.dynamic import Dispatch
-    app=Dispatch('PowerPoint.Application');path=a.pptx.resolve()
+    with quiet_powerpoint() as app:
+        _run_reading(app, a, m, bound)
+
+
+def _run_reading(app, a, m, bound):
+    path = a.pptx.resolve()
     def audit(file,first):
         with saved_copy(app,file) as (deck,snapshot):
             check_placeholders(snapshot)

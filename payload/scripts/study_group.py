@@ -1,5 +1,7 @@
 """Build or verify a single L1 ordinary-definition study group in PowerPoint."""
 import argparse
+from contextlib import contextmanager
+from functools import lru_cache
 import json
 import re
 import shutil
@@ -252,10 +254,53 @@ def characters(sh):
     return r.Characters
 
 
+@lru_cache(maxsize=128)
+def _utf16_offsets(text):
+    offsets = [0]
+    for c in text:
+        offsets.append(offsets[-1] + (2 if ord(c) > 0xffff else 1))
+    return offsets
+
+
 def char_span(text, start, count):
-    # Office counts UTF-16 code units, including supplementary CJK.
-    units = lambda s: len(s.encode('utf-16-le')) // 2
-    return units(text[:start])+1, units(text[start:start+count])
+    # Python indexes code points, Office uses 1-based UTF-16 code units.
+    offsets = _utf16_offsets(text)
+    return offsets[start] + 1, offsets[start + count] - offsets[start]
+
+
+@contextmanager
+def quiet_powerpoint():
+    """Suppress modal prompts only for this job. PowerPoint may share a user session."""
+    from win32com.client.dynamic import Dispatch
+    app = Dispatch('PowerPoint.Application')
+    previous = None
+    try:
+        previous = app.DisplayAlerts
+        app.DisplayAlerts = 1  # ppAlertsNone
+    except Exception:
+        pass
+    try:
+        yield app
+    finally:
+        if previous is not None:
+            try:
+                app.DisplayAlerts = previous
+            except Exception:
+                pass
+
+
+def send_behind(slide, shape, text):
+    """Move one layer at a time without looping forever on a locked shape."""
+    pos = shape.ZOrderPosition
+    for _ in range(slide.Shapes.Count + 5):
+        if pos < text.ZOrderPosition:
+            return
+        shape.ZOrder(3)
+        current = shape.ZOrderPosition
+        if current >= pos:
+            break
+        pos = current
+    require(shape.ZOrderPosition < text.ZOrderPosition, f'{shape.Name} 无法置于正文下层，请检查图层锁定')
 
 
 def glyph_lines(sh, selector):
@@ -386,8 +431,7 @@ def append_study(deck, library, plan):
             highlight = paste(slide, by_id(library.Slides.Item(2),40))
             highlight.Name = SWEEP+str(i)
             set_geometry(highlight, *bounds)
-            while highlight.ZOrderPosition > sh.ZOrderPosition:
-                highlight.ZOrder(3)
+            send_behind(slide, highlight, sh)
         for sel in state['red']:
             characters(sh)(*char_span(words(sh), *locate(words(sh), sel, '红字'))).Font.Color.RGB = RED
         put_notes(slide, state['notes'])
@@ -533,8 +577,11 @@ def main():
     else:
         plan = validate(raw)
     path = args.pptx.resolve()
-    from win32com.client.dynamic import Dispatch
-    app = Dispatch('PowerPoint.Application')
+    with quiet_powerpoint() as app:
+        _run_study(app, args, path, plan)
+
+
+def _run_study(app, args, path, plan):
     def reopen(file,first):
         with saved_copy(app,file) as (deck,snapshot):
             check_placeholders(snapshot)

@@ -39,6 +39,8 @@ from study_group import (
     RED,
     SHARED,
     apply_pinyin_fonts,
+    quiet_powerpoint,
+    send_behind,
     char_span,
     characters,
     geometry,
@@ -252,7 +254,21 @@ def set_group_text(shape, text):
 
 def ink_box(sh):
     tr = sh.TextFrame2.TextRange
-    return tr.BoundLeft, tr.BoundTop, tr.BoundLeft + tr.BoundWidth, tr.BoundTop + tr.BoundHeight
+    left, top = tr.BoundLeft, tr.BoundTop
+    return left, top, left + tr.BoundWidth, top + tr.BoundHeight
+
+
+def ink_height(sh):
+    return sh.TextFrame2.TextRange.BoundHeight
+
+
+def native_lines(sh):
+    """Use PowerPoint's line breaks, including punctuation rules and first-line indent."""
+    from win32com.client.dynamic import Dispatch
+    tr = Dispatch(sh.TextFrame.TextRange)
+    tr._FlagAsMethod('Lines')
+    count = tr.Lines().Count
+    return [tr.Lines(i, 1) for i in range(1, count + 1)]
 
 
 LEFT_PUNCT = set('，。、；：”’」』）》')
@@ -262,15 +278,18 @@ OPEN_PUNCT = set('“‘「『（《')
 # Per-run in-memory caches (cleared at the start of render_plan)
 _CHAR_BOXES_CACHE = {}
 _LAYOUT_CACHE = {}
+_INK_RIGHT_CACHE = {}
+_LINE_SPANS_CACHE = {}
 
 
 def clear_render_caches():
     _CHAR_BOXES_CACHE.clear()
     _LAYOUT_CACHE.clear()
+    _INK_RIGHT_CACHE.clear()
+    _LINE_SPANS_CACHE.clear()
 
 
-def char_boxes(sh):
-    full = words(sh)
+def _layout_metrics(sh, full):
     tf = sh.TextFrame2
     tr2 = tf.TextRange
     size = float(tr2.Font.Size)
@@ -310,23 +329,58 @@ def char_boxes(sh):
         round(float(tf.MarginLeft or 0.0), 1),
         round(float(tf.MarginTop or 0.0), 1),
         round(float(tf.MarginRight or 0.0), 1),
+        round(float(tf.MarginBottom or 0.0), 1) if anchor != 1 else None,
         hp,
     )
-    cached_rel = _CHAR_BOXES_CACHE.get(cache_key)
-    if cached_rel is not None:
-        return [None if b is None else (b[0] + l0, b[1] + t0, b[2] + l0, b[3] + t0) for b in cached_rel]
+    return cache_key, l0, t0, size, line_pitch
 
-    char = characters(sh)
+
+def _native_line_spans(sh, full, key):
+    """Cache Python indices for real lines. PowerPoint's Start counts UTF-16 units."""
+    if key not in _LINE_SPANS_CACHE:
+        offset = 0
+        spans = []
+        for line in native_lines(sh):
+            text = line.Text.rstrip('\r\n')
+            if not text:
+                continue
+            start = full.find(text, offset)
+            require(start >= 0, '无法定位原文自然行：' + text[:20])
+            offset = start + len(text)
+            spans.append((start, offset))
+        _LINE_SPANS_CACHE[key] = spans
+    return _LINE_SPANS_CACHE[key]
+
+
+def char_boxes(sh, indices=None, *, full=None, line_edges=False):
+    """Return a Python-indexed box list. Only fill missing glyphs requested by this operation."""
+    if full is None:
+        full = words(sh)
+    key, l0, t0, size, line_pitch = _layout_metrics(sh, full)
+    if line_edges and indices is not None:
+        # Dashed frames compare the selected range with the outer edges of each line.
+        # No glyphs in the middle of unrelated text are needed for that comparison.
+        indices = set(indices)
+        for a, end in _native_line_spans(sh, full, key):
+            indices.update((a, end - 1))
+    rel_boxes = _CHAR_BOXES_CACHE.setdefault(key, {})
+    char = None
     # Pixel-calibrated across PowerPoint exports (18.5pt-26pt, 1.2x-1.62x leading, SpaceAfter=0..8):
     # (glyph_center - BoundTop) = 0.65 * line_pitch - 0.20 * size  (max error <= 0.35pt on every line)
     cy_offset = 0.65 * line_pitch - 0.20 * size
-    boxes = []
-    rel_boxes = []
-    for i, c in enumerate(full):
+    boxes = [None] * len(full)
+    if indices is None:
+        indices = range(len(full))
+    for i in indices:
+        c = full[i]
         if c in ('\r', '\n'):
-            boxes.append(None)
-            rel_boxes.append(None)
             continue
+        if i in rel_boxes:
+            x, y, r, b = rel_boxes[i]
+            boxes[i] = (x + l0, y + t0, r + l0, b + t0)
+            continue
+        if char is None:
+            char = characters(sh)
         g = char(*char_span(full, i, 1))
         x, y, w = g.BoundLeft, g.BoundTop, g.BoundWidth
         x0, x1 = x, x + w
@@ -340,9 +394,8 @@ def char_boxes(sh):
         cy = y + cy_offset
         glyph_top = cy - size * 0.52
         glyph_bot = cy + size * 0.52
-        boxes.append((x0, glyph_top, x1, glyph_bot))
-        rel_boxes.append((x0 - l0, glyph_top - t0, x1 - l0, glyph_bot - t0))
-    _CHAR_BOXES_CACHE[cache_key] = rel_boxes
+        boxes[i] = (x0, glyph_top, x1, glyph_bot)
+        rel_boxes[i] = (x0 - l0, glyph_top - t0, x1 - l0, glyph_bot - t0)
     return boxes
 
 
@@ -395,68 +448,73 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
         round(float(min_side_pad), 2), round(float(max_fill_ratio), 4),
         tuple(sz_cands), tuple(width_deltas), padding or 'normal', line_sig,
     )
+
+    def format_body(sz, lr):
+        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1),
+                     align=1, indent=sz * 2, anchor=1)
+
     cached_layout = _LAYOUT_CACHE.get(layout_key)
     if cached_layout is not None:
         new_x, bw, sz, lr, actual_h = cached_layout
         set_geometry(sh, new_x, avail_top, bw, avail_h)
-        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+        format_body(sz, lr)
         return new_x, bw, sz, actual_h
 
-    fitting = []
+    # Measure at the widest setting first. Narrower widths cannot rescue an over-height
+    # paragraph. Reuse the formatted text and prune candidates by their minimum score.
+    best = None
+    fitting = 0
     set_geometry(sh, base_x, avail_top, base_w, avail_h)
     for sz in sz_cands:
+        if fitting >= 2 or (best and best[0] <= fitting * 18.0):
+            break
         lr = line_ratio_fn(sz)
-        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
-        h = ink_box(sh)[3] - ink_box(sh)[1]
-        if h <= avail_h:
-            if not fitting or (fitting[0] - sz <= 3.0 and len(fitting) < 3):
-                fitting.append(sz)
-            else:
-                break
-    if not fitting:
-        fitting = [sz_cands[-1]]
-
-    best = None
-    for s_rank, sz in enumerate(fitting):
-        lr = line_ratio_fn(sz)
+        sh.Width = base_w
+        format_body(sz, lr)
+        last_formatted = sz
+        base_h = ink_height(sh)
+        if base_h > avail_h:
+            continue
+        rank = fitting
+        fitting += 1
         for dw in width_deltas:
+            floor = rank * 18.0 + abs(dw) * 0.5
             cw = base_w + dw
-            cx = frame_cx - cw / 2.0
-            set_geometry(sh, cx, avail_top, cw, avail_h)
-            set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
-            actual_h = ink_box(sh)[3] - ink_box(sh)[1]
-            if actual_h > avail_h and len(fitting) > 1:
+            if not 0 < cw <= max_w or (best and floor >= best[0]):
                 continue
-            boxes = char_boxes(sh)
-            line_lefts, line_rights, line_counts = [], [], []
-            last_y = None
-            for bx in boxes:
-                if bx is None:
-                    continue
-                x0, y, r, _ = bx
-                if last_y is not None and abs(y - last_y) < 2.0:
-                    line_lefts[-1] = min(line_lefts[-1], x0)
-                    line_rights[-1] = max(line_rights[-1], r)
-                    line_counts[-1] += 1
-                else:
-                    line_lefts.append(x0)
-                    line_rights.append(r)
-                    line_counts.append(1)
-                    last_y = y
-            n_lines = len(line_counts)
-            rag = (max(line_rights[:-1]) - min(line_rights[:-1])) if n_lines >= 3 else 0.0
-            orphan_pen = 35.0 if (n_lines >= 3 and line_counts[-1] <= 2) else (12.0 if (n_lines >= 3 and line_counts[-1] == 3) else 0.0)
-            score = rag * 2.2 + orphan_pen + s_rank * 18.0 + abs(dw) * 0.5
+            sh.Width = cw
+            actual_h = ink_height(sh) if dw else base_h
+            if actual_h > avail_h:
+                continue
+            lines = native_lines(sh)
+            score = floor
+            if len(lines) >= 3:
+                rights = [line.BoundLeft + line.BoundWidth for line in lines[:-1]]
+                last = len(lines[-1].Text.strip())
+                score += (max(rights) - min(rights)) * 2.2
+                score += 35.0 if last <= 2 else (12.0 if last == 3 else 0.0)
             if best is None or score < best[0]:
-                best = (score, cx, cw, sz, lr, actual_h, min(line_lefts), max(line_rights))
+                best = (score, cw, sz, lr, actual_h)
 
-    _, bx, bw, sz, lr, actual_h, ink_l, ink_r = best
+    if best is None:
+        sz = sz_cands[-1]
+        lr = line_ratio_fn(sz)
+        sh.Width = base_w
+        if sz != last_formatted:
+            format_body(sz, lr)
+            last_formatted = sz
+        best = (0.0, base_w, sz, lr, ink_height(sh))
+    _, bw, sz, lr, actual_h = best
+    bx = frame_cx - bw / 2.0
+    set_geometry(sh, bx, avail_top, bw, avail_h)
+    if sz != last_formatted:
+        format_body(sz, lr)
+    ink_l, _, ink_r, _ = ink_box(sh)
     # Visual center shift: center actual glyph ink block [ink_l, ink_r] inside the frame
     ink_cx = (ink_l + ink_r) / 2.0
     shift_x = frame_cx - ink_cx
     new_x = max(inner_l, min(inner_r - bw, bx + shift_x))
-    set_geometry(sh, new_x, avail_top, bw, avail_h)
-    set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1), align=1, indent=sz * 2, anchor=3)
+    sh.Left = new_x
     _LAYOUT_CACHE[layout_key] = (new_x, bw, sz, lr, actual_h)
     return new_x, bw, sz, actual_h
 
@@ -468,6 +526,8 @@ def selector_obj(spec):
 
 
 def apply_red(sh, reds):
+    if not reds:
+        return
     full = words(sh)
     char = characters(sh)
     for item in reds or []:
@@ -583,18 +643,20 @@ def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜
     if not marks_spec:
         return []
     full = words(text_sh)
-    boxes = char_boxes(text_sh)
-    all_lines = group_lines(boxes)
+    spans = [locate_span(full, item) for item in marks_spec]
+    has_frame = any(isinstance(item, dict) and item.get('mode') == 'frame' for item in marks_spec)
+    indices = {i for start, n in spans for i in range(start, start + n)}
+    boxes = char_boxes(text_sh, indices, full=full, line_edges=has_frame)
+    all_lines = group_lines(boxes) if has_frame else []
     font_size = float(text_sh.TextFrame2.TextRange.Font.Size)
     all_rects = []
     idx = 0
-    for item in marks_spec:
+    for item, (start, count) in zip(marks_spec, spans):
         if isinstance(item, str):
             mode, color = 'brush', 'orange'
         else:
             mode = item.get('mode', 'brush')
             color = item.get('color', 'orange')
-        start, count = locate_span(full, item)
         sub_spans = [(start, count)] if mode == 'frame' else split_non_ellipsis_spans(full, start, count)
         for s_start, s_count in sub_spans:
             lines = group_lines(boxes[s_start:s_start + s_count])
@@ -619,8 +681,7 @@ def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜
                     obj = clone_preinjected(slide, 'M', 2, brush_id, fallback_deck=material, fallback_paste=paste)
                     set_geometry(obj, *rect)
                 obj.Name = f'{prefix}{idx}'
-                while obj.ZOrderPosition > text_sh.ZOrderPosition:
-                    obj.ZOrder(3)
+                send_behind(slide, obj, text_sh)
                 all_rects.append(rect)
     return all_rects
 
@@ -1248,7 +1309,7 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
             set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=1, indent=indent_val, anchor=3)
             card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
             card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
-            if not body_str or (ink_box(card)[3] - ink_box(card)[1] <= nh - 16):
+            if not body_str or (ink_height(card) <= nh - 16):
                 break
 
     elif btype == 'question_bar':
@@ -1330,7 +1391,7 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         body_str = '\r'.join(lines)
         for isz in (24, 22, 20, 18):
             set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, color=DARK, anchor=3)
-            if ink_box(tb)[3] - ink_box(tb)[1] <= bh - 24:
+            if ink_height(tb) <= bh - 24:
                 break
         if b.get('title'):
             p1 = tb.TextFrame2.TextRange.Paragraphs.Item(1)
@@ -1408,7 +1469,7 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
                 p1.Font.Name = p1.Font.NameFarEast = BODY
                 p1.Font.Size = psz + 1
                 p1.Font.Fill.ForeColor.RGB = RED  # Matches new 2026-12-04 template item10 native text style
-            if ink_box(txt_sh)[3] - ink_box(txt_sh)[1] <= inner_h:
+            if ink_height(txt_sh) <= inner_h:
                 break
 
     elif btype == 'focus_note':
@@ -1439,7 +1500,7 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         for fsz in (22, 20, 18.5, 17):
             set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
                          align=2 if len(body_txt) <= 22 else 1, indent=0, color=DARK, anchor=3)
-            if ink_box(txt_sh)[3] - ink_box(txt_sh)[1] <= bh - 24.0:
+            if ink_height(txt_sh) <= bh - 24.0:
                 break
 
     elif btype == 'reading_frame':
@@ -1557,38 +1618,21 @@ _INK_RIGHT_RATIO = {
 
 
 def _visual_ink_right(sh):
-    """Measure the true visual right edge of visible ink in sh (compensating for trailing CJK punct whitespace like '》')."""
+    """Measure only each native line's last visible glyph. Cache relative to the shape."""
     txt = words(sh)
-    if not txt or not txt.strip():
-        tr = sh.TextFrame2.TextRange
-        return tr.BoundLeft + tr.BoundWidth
-    boxes = char_boxes(sh)
-    # char_boxes already tightens LEFT_PUNCT/MID_PUNCT; refine with exact TTF ink ratios for rightmost glyph
-    char = characters(sh)
-    max_r = None
-    # Check rightmost non-whitespace char of each line (via char_boxes) or full scan for short citation
-    if len(txt) <= 32:
-        for i, c in enumerate(txt):
-            if c in ('\r', '\n', ' ', '\u3000'):
-                continue
-            g = char(*char_span(txt, i, 1))
-            ratio = _INK_RIGHT_RATIO.get(c, 0.96)
-            r = g.BoundLeft + g.BoundWidth * ratio
-            if max_r is None or r > max_r:
-                max_r = r
-        if max_r is not None:
-            return max_r
-    # For longer body text, pick the rightmost box from cached char_boxes and refine that character's exact ratio
-    best_idx, best_x1 = None, None
-    for i, b in enumerate(boxes):
-        if b is not None and (best_x1 is None or b[2] > best_x1):
-            best_idx, best_x1 = i, b[2]
-    if best_idx is not None:
-        c = txt[best_idx]
-        g = char(*char_span(txt, best_idx, 1))
-        return g.BoundLeft + g.BoundWidth * _INK_RIGHT_RATIO.get(c, 0.96)
-    tr = sh.TextFrame2.TextRange
-    return tr.BoundLeft + tr.BoundWidth
+    if not txt.strip():
+        return ink_box(sh)[2]
+    key, left, _, _, _ = _layout_metrics(sh, txt)
+    if key not in _INK_RIGHT_CACHE:
+        char = characters(sh)
+        ends = []
+        for start, end in _native_line_spans(sh, txt, key):
+            content = txt[start:end].rstrip()
+            if content:
+                g = char(*char_span(txt, start + len(content) - 1, 1))
+                ends.append(g.BoundLeft + g.BoundWidth * _INK_RIGHT_RATIO.get(content[-1], 0.96))
+        _INK_RIGHT_CACHE[key] = max(ends) - left
+    return left + _INK_RIGHT_CACHE[key]
 
 
 def align_citation(cite_sh, body_sh, box_left, box_width):
@@ -1890,9 +1934,11 @@ class LessonRenderer:
 
     def scaffold_slides(self, deck, slides_spec):
         """Stage 1: append all base template slides in order using cached in-memory duplicates."""
-        for spec in slides_spec:
+        for idx, spec in enumerate(slides_spec, 1):
             src_path, src_page = base_slide_source(self.level, spec)
             self._page_from(deck, src_path, src_page)
+            if idx % 5 == 0 or idx == len(slides_spec):
+                progress(f'Stage 1/3 底页 {idx}/{len(slides_spec)}')
 
     def render_preinjected(self, deck, slides_spec):
         """Stage 3: lay out every pre-scaffolded & OOXML-injected slide with zero clipboard usage."""
@@ -1908,6 +1954,8 @@ class LessonRenderer:
             cleanup_preinjected(slide)
             clean_placeholders(slide)
             put_notes(slide, spec.get('notes', ''))
+            if idx % 5 == 0 or idx == len(slides_spec):
+                progress(f'Stage 3/3 排版 {idx}/{len(slides_spec)} ({stype})')
             self.state_map.append({
                 'page': idx,
                 'type': stype,
@@ -1966,7 +2014,7 @@ class LessonRenderer:
         set_geometry(body_sh, bx, top_limit, bw, max_h)
         for size in (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16):
             set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
-            h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+            h = ink_height(body_sh)
             if h <= max_h:
                 break
         body_sh.Top = top_limit + max(0, (max_h - h) / 2)
@@ -2037,7 +2085,7 @@ class LessonRenderer:
             set_geometry(body_sh, bx, body_top, bw, body_max_h)
             for size in (25, 24, 22, 20, 19, 18, 16.5, 15.5, 14.5):
                 set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
-                h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+                h = ink_height(body_sh)
                 if h <= body_max_h:
                     break
             body_sh.Top = body_top + max(0, (body_max_h - h) / 2)
@@ -2046,11 +2094,13 @@ class LessonRenderer:
             set_text_box(title_sh, spec.get('title') or self.meta['title'], font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
             if has_author:
                 au_sz = max(15.5, min(19, round(size * 0.78)))
-                set_geometry(title_sh, 180, 68, 600, title_sz + 10)
-                set_geometry(au_sh, 180, 68 + title_sz + 6, 600, au_sz + 8)
+                t_top = max(84.0, body_sh.Top - (title_sz + au_sz + 24))
+                set_geometry(title_sh, 180, t_top, 600, title_sz + 10)
+                set_geometry(au_sh, 180, t_top + title_sz + 6, 600, au_sz + 8)
                 set_text_box(au_sh, words(au_sh), font=BODY, size=au_sz, line=round(au_sz * 1.28, 1), align=2, color=GRAY)
             else:
-                set_geometry(title_sh, 180, 76, 600, title_sz + 10)
+                t_top = max(88.0, body_sh.Top - (title_sz + 20))
+                set_geometry(title_sh, 180, t_top, 600, title_sz + 10)
             if page_key:
                 self.reading_cache[page_key] = s
         else:
@@ -2166,7 +2216,6 @@ class LessonRenderer:
         block_h = actual_h + cite_gap + cite_h
         orig_top = 103.0 + max(18.0, (334.0 - block_h) * 0.42)
         set_geometry(orig_sh, ox, orig_top, ow, actual_h + 8.0)
-        orig_sh.TextFrame2.VerticalAnchor = 1
 
         # Citation at bottom-right of left board
         cite = spec.get('citation') or self.meta.get('lesson_citation', f'——选自{self.meta["title"]}')
@@ -2211,7 +2260,7 @@ class LessonRenderer:
             set_geometry(defs_sh, 538, 212, 298, 196)
             for dsz in (24, 22, 20, 18.5, 17):
                 set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line=round(dsz * 1.50, 1), align=1, anchor=1)
-                if not defs_texts or (ink_box(defs_sh)[3] - ink_box(defs_sh)[1] <= 190):
+                if not defs_texts or (ink_height(defs_sh) <= 190):
                     break
 
             # Place compact inline category capsules right next to their corresponding definition line
@@ -2302,7 +2351,6 @@ class LessonRenderer:
         white_h = bh - 32.0
         orig_top = bt + 16.0 + max(16.0, (white_h - block_h) * 0.43)
         set_geometry(orig_sh, tx, orig_top, tw, actual_h + 8.0)
-        orig_sh.TextFrame2.VerticalAnchor = 1
         cy = orig_top + actual_h + cite_gap
 
         cite_sh = None
@@ -2484,7 +2532,7 @@ class LessonRenderer:
             if body_max_h > 0:
                 for sz in (24, 22, 21, 20, 19, 18, 17, 16, 15, 14):
                     set_text_box(body_sh, full, font=BODY, size=sz, line=round(sz * 1.44, 1), align=1, indent=sz * 2, after=4, anchor=3 if hide_title else 1)
-                    actual_h = ink_box(body_sh)[3] - ink_box(body_sh)[1]
+                    actual_h = ink_height(body_sh)
                     if actual_h <= body_max_h:
                         break
         else:
@@ -2527,7 +2575,6 @@ class LessonRenderer:
                 set_geometry(title_sh, 240.0, block_top, 480.0, 32.0)
             orig_top = block_top + title_block
             set_geometry(body_sh, tx, orig_top, tw, actual_h + 8.0)
-            body_sh.TextFrame2.VerticalAnchor = 1
             cite_y = orig_top + actual_h + cite_gap
 
         cite_sh = None
@@ -2723,7 +2770,7 @@ class LessonRenderer:
         for lsz in lower_cands:
             lline = round(lsz * 1.40, 1)
             set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=lsz * 2, anchor=1)
-            lh = ink_box(lower_sh)[3] - ink_box(lower_sh)[1]
+            lh = ink_height(lower_sh)
             lower_metrics.append((lsz, lline, lh))
 
         # Pre-create column boxes if multi-column
@@ -2745,13 +2792,13 @@ class LessonRenderer:
                 for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
                     set_geometry(box, upper_left + c_idx * (col_w + gap), board_t + 16.0, col_w, 300.0)
                     set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
-                    max_ch = max(max_ch, ink_box(box)[3] - ink_box(box)[1])
+                    max_ch = max(max_ch, ink_height(box))
                 upper_metrics.append((usz, uline, max_ch, chunks))
             else:
                 k_text = '\r'.join(k_lines) if is_list else k_lines
                 set_geometry(upper_sh, upper_left, board_t + 16.0, upper_total_w, 300.0)
                 set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
-                uh = ink_box(upper_sh)[3] - ink_box(upper_sh)[1]
+                uh = ink_height(upper_sh)
                 upper_metrics.append((usz, uline, uh, None))
 
         # Jointly pick the most readable & harmonious (upper_sz, lower_sz, div_y)
@@ -2846,7 +2893,13 @@ class LessonRenderer:
         return s
 
 
+def progress(message):
+    print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
+
+
 def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False):
+    t_start = time.perf_counter()
+    progress('读取规划与检查原稿')
     plan = json.loads(Path(plan_path).read_text(encoding='utf-8-sig'))
     if not skip_gate:
         from harness_gate import check_plan
@@ -2867,15 +2920,11 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
     out_path = Path(out_pptx).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    from win32com.client.dynamic import Dispatch
-    app = Dispatch('PowerPoint.Application')
-
     clear_render_caches()
-    t_start = time.time()
+    progress(f'Stage 1/3 启动 PowerPoint，{level} 共 {len(plan["slides"])} 页')
     slide_injections = collect_slide_injections(plan, level)
-    renderer = LessonRenderer(app, level, meta, can_park=True)
-
-    with tempfile.TemporaryDirectory(prefix='render-lesson-', dir=out_path.parent) as work:
+    with quiet_powerpoint() as app, tempfile.TemporaryDirectory(prefix='render-lesson-', dir=out_path.parent) as work:
+        renderer = LessonRenderer(app, level, meta, can_park=True)
         scratch = Path(work) / (uuid4().hex + '.pptx')
         shutil.copyfile(LEVEL_MASTERS[level], scratch)
 
@@ -2893,12 +2942,15 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
             deck.Close()
 
         # Stage 2 (OOXML): pre-inject required native component prototypes directly into ZIP (~0.3s, zero clipboard)
+        progress('Stage 2/3 注入原生组件')
         injected_cnt = inject_prototypes(scratch, {'M': MATERIAL, 'S': SHARED}, slide_injections)
 
+        progress(f'Stage 3/3 已注入 {injected_cnt} 个组件，开始排版')
         # Stage 3 (COM): lay out text, marks, and boards in-place with zero Copy()/Paste()
         deck = app.Presentations.Open(str(scratch), 0, 0, 0)
         try:
             renderer.render_preinjected(deck, plan['slides'])
+            progress('Stage 3/3 保存课件')
             deck.Save()
         finally:
             if not deck.Saved:
@@ -2906,6 +2958,7 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
             deck.Close()
 
         # Verify zero default placeholders before committing output
+        progress('Stage 3/3 检查占位框并写入成品')
         check_placeholders(scratch)
         scratch.replace(out_path)
 
@@ -2913,8 +2966,8 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
     map_path.parent.mkdir(parents=True, exist_ok=True)
     map_path.write_text(json.dumps({'level': level, 'title': meta['title'], 'slides': renderer.state_map},
                                    ensure_ascii=False, indent=2), encoding='utf-8')
-    elapsed = time.time() - t_start
-    print(f'Rendered {len(renderer.state_map)} slides ({level}) in {elapsed:.1f}s '
+    elapsed = time.perf_counter() - t_start
+    progress(f'Rendered {len(renderer.state_map)} slides ({level}) in {elapsed:.1f}s '
           f'(0-clipboard, injected={injected_cnt}, cache: tpl={len(renderer._tpl_cache)}, '
           f'layout={len(_LAYOUT_CACHE)}, char={len(_CHAR_BOXES_CACHE)}) -> {out_path}')
     print(f'State map -> {map_path}')

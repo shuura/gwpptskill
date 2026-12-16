@@ -6,19 +6,26 @@ Hard errors block rendering whenever the plan breaks core manuscript fidelity:
   3) Fabricated or rewritten speaker notes not grounded verbatim in the recording/transcript
      (works BOTH with --recording and with --transcript alone!);
   4) Fabricated callouts / structure labels / boards / prompt Q&A / translations not requested
-     by transcript 【】 cues or not grounded in the transcript.
+     by the manuscript. Uncertain visual cues are flagged for review, never used to waive Q&A checks.
 """
 from __future__ import annotations
 
 from pathlib import Path
 import argparse
+import html
 import json
 import re
 import sys
 
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？；])')
 CLAUSE_SPLIT_RE = re.compile(r'[，。；！？、：—\-\n\r]+')
-MARKER_RE = re.compile(r'【([^】]+)】')
+MARKER_RE = re.compile(r'【([^】]+)】|〔([^〕]+)〕|\[([^\[\]]+)\](?!\()')
+PAGE_RE = re.compile(r'(?:[-—–]?\s*[0-9]+\s*[-—–]?|第\s*[0-9]+\s*页)')
+SPEAKER_RE = re.compile(r'^(?:老师|教师|师|旁白|讲师|解说|配音员)\s*[：:]\s*')
+STAGE_RE = re.compile(
+    r'[（(]\s*(?:停顿?(?:\s*[0-9一二三四五六七八九十几.]+\s*秒)?|轻声|重读|慢读|稍停|'
+    r'读作[^）)]*|读\s*[a-zA-ZüÜ\u00c0-\u024f\u0300-\u036f\s/·]+|注(?:意)?\s*[：:][^）)]*)\s*[）)]'
+)
 PINYIN_PAREN_RE = re.compile(r'[（(][a-zA-ZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ\s/·\'’]+[）)]')
 CJK_ALNUM_RE = re.compile(r'[\u4e00-\u9fff0-9a-zA-Z]+')
 CJK_TOKEN_RE = re.compile(r'[\u4e00-\u9fff]{2,}')
@@ -28,13 +35,16 @@ BOILERPLATE_MARKERS = {
     '思考题页面', '互动', '交互', '环节名称',
 }
 
-CALLOUT_MARKER_KW = ('花字', '旁出', '结构', '清板书', '出字', '关键词', '标出', '提示字', '脉络')
+CALLOUT_MARKER_KW = ('花字', '旁出', '结构', '清板书', '出字', '关键词', '标出', '提示字', '脉络',
+                     '提示', '重点', '标注', '字效')
 BOARD_MARKER_KW = (
     '板', '板书', '卡', '人物', '道理', '主旨', '景物', '手法', '典故', '成语',
     '句式', '译文', '句译', '答案', '结论', '要点', '点题', '作用', '特点',
     '对比', '表格', '脉络', '清单', '备注', '释义标签',
+    '总结', '归纳', '梳理', '出示', '展示', '屏幕', '画面', '批注', '背景', '简介',
+    '作者', '词条', '释义', '解释', '思考', '问题', '名句', '赏析', '字词',
 )
-TRANSLATION_MARKER_KW = ('译文', '翻译', '句译', '释义框', '释义标签')
+TRANSLATION_MARKER_KW = ('译文', '翻译', '句译', '释义框', '释义标签', '整句意思', '白话', '句意')
 
 _GENERIC_FILLER_TOKENS = {
     '板子', '板书', '人物', '道理', '主旨', '景物', '手法', '特点', '作用',
@@ -102,16 +112,32 @@ def split_recording_sentences(text: str) -> list[str]:
     return sentences
 
 
-def read_transcript_text(path: Path) -> str:
+def read_transcript_text(path: Path, marked: list[str] | None = None) -> str:
     suffix = path.suffix.lower()
     if suffix == '.pdf':
         try:
-            import fitz
+            import pymupdf as fitz
         except ImportError as exc:
             raise RuntimeError('读取 PDF 逐字稿需要安装 PyMuPDF (fitz)') from exc
         doc = fitz.open(str(path))
         try:
-            return '\n'.join(page.get_text('text') for page in doc)
+            pages = []
+            for page in doc:
+                pages.append(page.get_text('text'))
+                if marked is None:
+                    continue
+                for block in page.get_text('dict', flags=0)['blocks']:
+                    for line in block.get('lines', []):
+                        for span in line['spans']:
+                            rgb = span['color']
+                            channels = (rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+                            if max(channels) - min(channels) > 24:
+                                marked.append(span['text'])
+                for ann in page.annots(types=[fitz.PDF_ANNOT_HIGHLIGHT]):
+                    for i in range(0, len(ann.vertices), 4):
+                        rect = fitz.Quad(ann.vertices[i:i+4]).rect
+                        marked.append(page.get_textbox(rect))
+            return '\n'.join(pages)
         finally:
             doc.close()
     if suffix == '.docx':
@@ -122,6 +148,24 @@ def read_transcript_text(path: Path) -> str:
         ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
         paras = []
         for p in xml.findall('.//w:p', ns):
+            if marked is not None:
+                chunk = []
+                for run in p.findall('.//w:r', ns):
+                    props = run.find('w:rPr', ns)
+                    highlighted = False
+                    if props is not None:
+                        for tag, attr in (('highlight', 'val'), ('shd', 'fill'), ('color', 'val')):
+                            el = props.find('w:' + tag, ns)
+                            value = el.get('{' + ns['w'] + '}' + attr, '').lower() if el is not None else ''
+                            if value not in ('', 'none', 'auto', 'ffffff', '000000', 'black', 'white'):
+                                highlighted = True
+                    if highlighted:
+                        chunk.extend(x.text or '' for x in run.findall('.//w:t', ns))
+                    elif chunk:
+                        marked.append(''.join(chunk))
+                        chunk.clear()
+                if chunk:
+                    marked.append(''.join(chunk))
             txt = ''.join(t.text or '' for t in p.findall('.//w:t', ns))
             if txt.strip():
                 paras.append(txt)
@@ -129,13 +173,34 @@ def read_transcript_text(path: Path) -> str:
     return path.read_text(encoding='utf-8-sig')
 
 
+def _plain_markup(text: str) -> str:
+    text = html.unescape((text or '').replace('\u200b', ''))
+    text = re.sub(r'<(title|script|style)\b[^>]*>.*?</\1\s*>', '', text, flags=re.I | re.S)
+    text = re.sub(r'<(?:br\b[^>]*|/p\s*)>', '\n', text, flags=re.I)
+    text = re.sub(r'</?[a-zA-Z][^>]*>', '', text)
+    text = re.sub(r'!?\[([^\]]*)\]\([^\n)]*\)', r'\1', text)
+    return re.sub(r'[*_~]+', '', text)
+
+
 def _cut_post_lesson(text: str) -> str:
-    return re.split(r'\n\s*(?:上集|中集|下集)?课后练习\b|\n\s*---\s*\n.*课后练习', text, maxsplit=1)[0]
+    return re.split(r'(?m)^\s*#*\s*(?:上集|中集|下集)?课后练习(?:\b|[：:])', text, maxsplit=1)[0]
+
+
+def _spoken_lines(text: str, *, pdf_pages=False) -> str:
+    main = _cut_post_lesson(_plain_markup(text))
+    main = STAGE_RE.sub('', MARKER_RE.sub('', main))
+    kept = []
+    for raw in main.splitlines():
+        line = SPEAKER_RE.sub('', raw.strip())
+        if not line or (pdf_pages and PAGE_RE.fullmatch(line)):
+            continue
+        kept.append(line)
+    return '\n'.join(kept)
 
 
 def extract_transcript_spoken_text(text: str) -> str:
     """Strip 【】 cues, metadata headings, and post-lesson exercises to recover pure spoken text."""
-    main_text = _cut_post_lesson((text or '').replace('\u200b', ''))
+    main_text = _spoken_lines(text, pdf_pages=True)
     kept = []
     for raw_line in main_text.splitlines():
         line = raw_line.strip()
@@ -147,16 +212,14 @@ def extract_transcript_spoken_text(text: str) -> str:
             continue
         if re.fullmatch(r'第[一二三四五六七八九十]+部分[：:\s].*', line):
             continue
-        cleaned = MARKER_RE.sub('', line).strip()
-        if cleaned:
-            kept.append(cleaned)
+        kept.append(line)
     return '\n'.join(kept)
 
 
 def extract_all_raw_markers(text: str) -> list[str]:
     """Return every 【...】 cue in the main body (excluding post-lesson exercises)."""
-    main_text = _cut_post_lesson(text or '')
-    return [m.strip() for m in MARKER_RE.findall(main_text) if m.strip()]
+    main_text = _cut_post_lesson(_plain_markup(text))
+    return [m[m.lastindex].strip() for m in MARKER_RE.finditer(main_text) if m[m.lastindex].strip()]
 
 
 def extract_transcript_markers(text: str) -> list[str]:
@@ -250,6 +313,12 @@ def _text_grounded_in(candidate: str, reference_cjk: str, min_ratio: float = 0.5
     return total_chars > 0 and (matched_chars / total_chars) >= min_ratio
 
 
+def _prompt_grounded(text: str, pool: str) -> bool:
+    # A genuine opening clause must not mask a fabricated question or answer after it.
+    text = re.sub(r'[【】〔〕\[\]]', '', text)
+    return all(norm_cjk(clause) in pool for clause in CLAUSE_SPLIT_RE.split(text))
+
+
 def _notes_slide_unmatched_clauses(notes: str, ref_cjk: str) -> list[str]:
     """Return clauses from slide notes that do NOT appear verbatim in reference spoken text."""
     full_cjk = norm_cjk(notes)
@@ -258,13 +327,15 @@ def _notes_slide_unmatched_clauses(notes: str, ref_cjk: str) -> list[str]:
     if full_cjk in ref_cjk:
         return []
     bad = []
+    checked_count = 0
     for raw_clause in CLAUSE_SPLIT_RE.split(notes):
         c_cjk = norm_cjk(raw_clause)
         if len(c_cjk) < 3:
             continue
+        checked_count += 1
         if c_cjk not in ref_cjk:
             bad.append(raw_clause.strip())
-    if not bad and len(full_cjk) >= 3:
+    if checked_count == 0 and len(full_cjk) >= 3:
         # Whole note had only short fragments that collectively aren't in source
         bad.append(notes.strip())
     return bad
@@ -304,6 +375,8 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         all_notes_raw.append(notes)
         if '【' in notes or '】' in notes:
             errors.append(f'P{idx:02d} 备注残留制作标记【】：{notes[:40]}')
+        elif MARKER_RE.search(notes):
+            errors.append(f'P{idx:02d} 备注残留方括号制作标记：{notes[:40]}')
 
     concat_notes_norm = norm_ws(''.join(all_notes_raw))
     concat_notes_loose = norm_ws(strip_pinyin_parens(''.join(all_notes_raw)))
@@ -311,9 +384,10 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
 
     has_rec = bool(recording_path and recording_path.is_file())
     has_tr = bool(transcript_path and transcript_path.is_file())
-    tr_text = read_transcript_text(transcript_path) if has_tr else ''
+    marked = []
+    tr_text = read_transcript_text(transcript_path, marked) if has_tr else ''
     tr_spoken = extract_transcript_spoken_text(tr_text) if has_tr else ''
-    rec_text = recording_path.read_text(encoding='utf-8-sig').replace('\u200b', '') if has_rec else ''
+    rec_text = _spoken_lines(recording_path.read_text(encoding='utf-8-sig')) if has_rec else ''
 
     if not has_rec and not has_tr:
         warnings.append('未传入 --recording 或 --transcript，已跳过原稿防漏与防加戏硬门禁；正式出稿请务必传入原稿路径')
@@ -321,7 +395,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     # 2. Hard Gate: bidirectional spoken-notes fidelity (works with --recording OR --transcript alone!)
     ref_spoken_text = rec_text if has_rec else tr_spoken
     ref_label = '录音稿' if has_rec else '逐字稿'
-    if ref_spoken_text:
+    if has_rec or has_tr:
         ref_cjk = norm_cjk(ref_spoken_text)
         # 2a. Forward coverage check (recording sentences must not be silently dropped)
         if has_rec:
@@ -350,7 +424,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
 
         # 2b. Reverse anti-fabrication check (NO invented / paraphrased speaker notes!)
         # Combine recording + transcript spoken text as allowed verbatim pool when both are given
-        allowed_spoken_cjk = ref_cjk + (norm_cjk(tr_spoken) if (has_rec and has_tr) else '')
+        allowed_spoken_cjk = ref_cjk + ('|' + norm_cjk(tr_spoken) if (has_rec and has_tr) else '')
         fab_notes = []
         for idx, sl in enumerate(slides, 1):
             notes_txt = (sl.get('notes', '') or '').replace('\u200b', '')
@@ -411,8 +485,17 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     if has_tr:
         raw_markers = extract_all_raw_markers(tr_text)
         markers = extract_transcript_markers(tr_text)
-        tr_all_cjk = norm_cjk(tr_text)
+        main = _cut_post_lesson(_plain_markup(tr_text))
+        marked = [m.strip() for m in marked if m.strip() and m.strip() in main]
+        alternate = [m[m.lastindex] for m in MARKER_RE.finditer(main) if m.lastindex != 1]
+        marked.extend(alternate)
+        marked_cjk = norm_cjk(' '.join(marked))
         all_markers_cjk = norm_cjk(' '.join(raw_markers))
+        tr_all_cjk = '|'.join((norm_cjk(main), norm_cjk(tr_spoken), all_markers_cjk, marked_cjk))
+        # An untagged PDF may have flattened colour cues. Only visual provenance is
+        # uncertain; never downgrade notes, recording omissions or invented Q&A.
+        ambiguous = (bool(marked)
+                     or (transcript_path.suffix.lower() in ('.pdf', '.docx') and len(markers) <= 1))
 
         # Partition 【】 cues into callout-authorizing vs board-authorizing cues
         callout_specific_payloads: list[str] = []
@@ -436,11 +519,12 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             if any(k in mk for k in TRANSLATION_MARKER_KW):
                 has_translation_cue = True
 
-        callout_payload_cjk = norm_cjk(' '.join(callout_specific_payloads))
-        board_payload_cjk = norm_cjk(' '.join(board_specific_payloads))
+        callout_payload_cjk = norm_cjk(' '.join(callout_specific_payloads + marked))
+        board_payload_cjk = norm_cjk(' '.join(board_specific_payloads + marked))
         # A generic board cue without payload can authorize boards whose text comes from the transcript
         used_generic_callouts: set[str] = set()
-        used_generic_boards: set[str] = set()
+        # Each slot represents a board, not the number of progressive reveals on it.
+        generic_boards: list[tuple[int, str, str, str]] = []
 
         fab_callouts = []
         fab_boards = []
@@ -472,17 +556,17 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             # 3b. Boards / focus_note / title_note / sequence_cards
             board_entries = []
             if sl.get('focus_note'):
-                board_entries.append(('focus_note', str(sl['focus_note'])))
+                board_entries.append(('focus_note', '', str(sl['focus_note'])))
             if sl.get('title_note'):
                 tn = sl['title_note']
-                board_entries.append(('title_note', tn if isinstance(tn, str) else str(tn.get('text', ''))))
+                board_entries.append(('title_note', '', tn if isinstance(tn, str) else str(tn.get('text', ''))))
             if sl.get('sequence_cards'):
                 sc_list = sl['sequence_cards'] if isinstance(sl['sequence_cards'], list) else [sl['sequence_cards']]
                 sc_txt = ' '.join(
                     (c.get('title', '') + ' ' + ' '.join(str(x) for x in c.get('items', [])))
                     for c in sc_list if isinstance(c, dict)
                 )
-                board_entries.append(('sequence_cards', sc_txt))
+                board_entries.append(('sequence_cards', '', sc_txt))
             if sl.get('board'):
                 b_list = sl['board'] if isinstance(sl['board'], list) else [sl['board']]
                 for b in b_list:
@@ -496,9 +580,10 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     ]
                     if b.get('items'):
                         parts.extend(str(x) for x in b['items'])
-                    board_entries.append((kind, ' '.join(parts)))
+                    theme = norm_cjk(str(b.get('name') or b.get('title') or b.get('label') or ''))
+                    board_entries.append((kind, theme, ' '.join(parts)))
 
-            for bkind, btxt in board_entries:
+            for bkind, theme, btxt in board_entries:
                 btxt = btxt.strip()
                 if not btxt:
                     continue
@@ -510,9 +595,20 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     continue
                 # Allow if transcript has generic 【出人物板】/【出道理板】 cues AND board text is grounded in transcript
                 if board_generic_slots > 0 and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
-                    used_generic_boards.add(norm_cjk(btxt)[:24])
-                    if len(used_generic_boards) <= board_generic_slots:
-                        continue
+                    content = norm_cjk(btxt)
+                    state = (idx, bkind, theme, content)
+                    for slot, (page, kind, topic, previous) in enumerate(generic_boards):
+                        if kind != bkind or theme != topic:
+                            continue
+                        if previous == content or (page == idx - 1 and (theme or content.startswith(previous))):
+                            generic_boards[slot] = state
+                            break
+                    else:
+                        if len(generic_boards) >= board_generic_slots:
+                            fab_boards.append((idx, stype, bkind, btxt[:50]))
+                            continue
+                        generic_boards.append(state)
+                    continue
                 fab_boards.append((idx, stype, bkind, btxt[:50]))
 
             # 3c. Sentence translation boxes (must come from transcript, and only when requested)
@@ -520,27 +616,34 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 tt = sl['translation'] if isinstance(sl['translation'], str) else str(sl['translation'].get('text', ''))
                 if not _text_grounded_in(tt, tr_all_cjk, min_ratio=0.55):
                     fab_translations.append((idx, stype, f'稿外译文「{tt[:40]}」'))
-                elif not has_translation_cue:
+                elif not has_translation_cue and norm_cjk(tt) not in marked_cjk:
                     fab_translations.append((idx, stype, f'逐字稿【】未要求出句译框却添加了「{tt[:40]}」'))
 
             # 3d. Prompt question & answer must be grounded in transcript
             if stype == 'prompt':
                 q = str(sl.get('question', '') or '').strip()
-                if q and not _text_grounded_in(q, tr_all_cjk, min_ratio=0.55):
+                if q and not _prompt_grounded(q, tr_all_cjk):
                     fab_prompts.append((idx, '提问', q[:50]))
                 a = str(sl.get('answer', '') or '').strip()
-                if a and not _text_grounded_in(a, tr_all_cjk, min_ratio=0.55):
+                if a and not _prompt_grounded(a, tr_all_cjk):
                     fab_prompts.append((idx, '答案', a[:50]))
 
-        if fab_callouts:
+        if ambiguous:
+            for idx, stype, ct in fab_callouts:
+                warnings.append(f'P{idx:02d} ({stype}) 花字来源待核「{ct}」，请对照原稿颜色或方括号标记')
+            for idx, stype, kind, txt in fab_boards:
+                warnings.append(f'P{idx:02d} ({stype}/{kind}) 板书来源待核「{txt}」，请对照原稿颜色或方括号标记')
+            for idx, stype, msg in fab_translations:
+                warnings.append(f'P{idx:02d} ({stype}) 句译来源待核，{msg}，请对照原稿颜色或方括号标记')
+        if fab_callouts and not ambiguous:
             errors.append(f'发现 {len(fab_callouts)} 处逐字稿【】未要求的花字/结构标签（严禁把普通口播擅自提炼成新花字）：')
             for idx, stype, ct in fab_callouts[:10]:
                 errors.append(f'  - P{idx:02d} ({stype}) 未指定花字：「{ct}」')
-        if fab_boards:
+        if fab_boards and not ambiguous:
             errors.append(f'发现 {len(fab_boards)} 处逐字稿【】未要求的额外板书（严禁把普通口播擅自提炼成新板书）：')
             for idx, stype, bkind, btxt in fab_boards[:10]:
                 errors.append(f'  - P{idx:02d} ({stype}/{bkind}) 未指定板书：「{btxt}」')
-        if fab_translations:
+        if fab_translations and not ambiguous:
             errors.append(f'发现 {len(fab_translations)} 处未经原稿要求的句译框：')
             for idx, stype, msg in fab_translations[:8]:
                 errors.append(f'  - P{idx:02d} ({stype}) {msg}')
@@ -624,7 +727,7 @@ def print_checklist(recording_path: Path | None, transcript_path: Path | None):
     out = {}
     if recording_path and recording_path.is_file():
         rec_raw = recording_path.read_text(encoding='utf-8-sig').replace('\u200b', '')
-        sents = split_recording_sentences(rec_raw)
+        sents = split_recording_sentences(_spoken_lines(rec_raw))
         out['recording_count'] = len(sents)
         out['total_spoken_chars'] = sum(spoken_char_count(s) for s in sents)
         out['fidelity_rule'] = (
@@ -634,7 +737,10 @@ def print_checklist(recording_path: Path | None, transcript_path: Path | None):
         )
         out['recording_sentences'] = [f'{i:02d}. {s}' for i, s in enumerate(sents, 1)]
     if transcript_path and transcript_path.is_file():
-        txt = read_transcript_text(transcript_path)
+        marked = []
+        txt = read_transcript_text(transcript_path, marked)
+        if marked:
+            out['colour_marks'] = [m for m in marked if m.strip() and m in _cut_post_lesson(txt)]
         out['markers'] = extract_transcript_markers(txt)
         out['tables'] = extract_transcript_tables(transcript_path)
         if not recording_path:

@@ -421,7 +421,7 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
             state['tracked'] = sorted(remote_files.keys())
     elif is_partial:
         # Track partial files already managed locally without advancing version/tree_hash
-        managed = (prev_partial_tracked - actually_deleted) | (set(remote_files.keys()) - set(locked_skipped))
+        managed = (prev_tracked - actually_deleted) | (set(remote_files.keys()) - set(locked_skipped))
         state['partial_tracked'] = sorted(managed)
     state['hash_cache'] = hash_cache
     save_json_atomic(STATE_FILE, state)
