@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "explicit_term_emphasis": "EXPLICIT_TERM_EMPHASIS",
+  "callout_colors": {"structure": "yellow", "prompt_question": "green", "reveal_keyword": "blue", "atmosphere": "orange"},
+  "callout_forbidden": ["knowledge", "definition", "moral", "complete_answer", "declarative_board"],
+  "unscripted_callouts": 0,
+  "definition_policy": {"default": "replace", "parallel_conditions": ["same_complete_clause_combination"], "parallel_max": 2, "combination_max": 3, "cross_clause_parallel": false, "require_word_board_membership_when_present": true},
+  "notes_policy": {"required_except": ["cover", "section"]},
+  "highlight_policy": {"page_types": ["reading", "appreciation", "study_wide"], "max_unapproved_coverage": 0.85, "authorization": "exact_manuscript_highlight_marker", "reading_intro_clean": true, "appreciation_closing_clean": true, "appreciation_fulltext_default": "reuse_fulltext"},
+  "red_lifecycle": {"replace_on_new_focus": true, "retain_for_immediate_same_sentence_translation": true, "clear_on_independent_narration": true, "clear_on_new_passage": true},
+  "translation": {"same_sentence_immediate": "retain_split", "independent_or_cross_sentence": "wide_and_clear_definitions_and_red"}
+}

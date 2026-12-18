@@ -25,6 +25,7 @@ REQUIRED_PARTIAL_FILES = (
     '安装与依赖.md',
     '开启后台自动更新.bat',
     '关闭后台自动更新.bat',
+    'policy/policy.json',
     'scripts/auto_update.py',
     'assets/小古文模板库/小古文模板素材.pptx',
     'assets/小古文模板库/组件索引.json',
@@ -76,8 +77,8 @@ def collect_scheme_a_files(skill_dir: Path) -> dict[str, Path]:
                 continue
             selected[rel.as_posix()] = p
 
-    # 2. Whole directories: references/, tests/, assets/小古文模板库/
-    for subdir in ('references', 'tests', 'assets/小古文模板库'):
+    # 2. Whole directories: policy/, references/, tests/, assets/小古文模板库/
+    for subdir in ('policy', 'references', 'tests', 'assets/小古文模板库'):
         base = skill_dir / Path(*subdir.split('/'))
         if not base.is_dir():
             continue
@@ -138,7 +139,7 @@ def run_syntax_gates(selected: dict[str, Path]):
         raise RuntimeError('Syntax gate failed:\n  ' + '\n  '.join(errors))
 
 
-def sync_payload(skill_dir: Path, deploy_root: Path, *, check_only: bool = False, max_bytes: int = MAX_BYTES_DECIMAL_10MB):
+def sync_payload(skill_dir: Path, deploy_root: Path, *, check_only: bool = False, max_bytes: int = MAX_BYTES_DECIMAL_10MB, skill_name: str = 'classical-ppt-simple'):
     skill_dir = skill_dir.resolve()
     deploy_root = deploy_root.resolve()
     if not skill_dir.is_dir():
@@ -186,7 +187,7 @@ def sync_payload(skill_dir: Path, deploy_root: Path, *, check_only: bool = False
         generated_at = now.isoformat(timespec='seconds')
 
     manifest = {
-        'skill': skill_dir.name,
+        'skill': skill_name,
         'partial': True,
         'version': version,
         'tree_hash': tree_hash,
@@ -257,9 +258,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--skill-dir', type=Path, default=DEFAULT_SKILL_DIR, help='Path to classical-ppt-simple directory')
     p.add_argument('--deploy-dir', type=Path, default=DEPLOY_ROOT, help='Path to pptsync-deploy directory')
+    p.add_argument('--skill-name', default='classical-ppt-simple', help='Skill name written into manifest.json')
     p.add_argument('--check-only', action='store_true', help='Validate files and syntax without writing payload')
     args = p.parse_args()
-    sync_payload(args.skill_dir, args.deploy_dir, check_only=args.check_only)
+    sync_payload(args.skill_dir, args.deploy_dir, check_only=args.check_only, skill_name=args.skill_name)
 
 
 if __name__ == '__main__':

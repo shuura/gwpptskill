@@ -1,79 +1,27 @@
 ---
 name: classical-ppt-simple
-description: 小古文 PPT 简版：从带画面标记的逐字稿出发，按环节规则与同级真课范例用通用渲染引擎一键生成可编辑整课 PPTX，支持全部 37 个原生模板组件与可编辑表格；也可在初稿上局部修版与复盘迭代。
+description: 按带画面标记逐字稿与轻量语义动作编译小古文课件计划，执行确定性切页、状态机、母版路由及门禁。
 ---
 
-# 按稿套版做小古文课件
+# classical-ppt-simple
 
-## 1. 三条边界：硬底线 vs 灵活区 vs 机器防呆
+脚本负责切页、页面状态机、选版、绘制和门禁；AI 只输出闭集语义动作 `actions.json`，不直接编写版式参数或累计页面状态。唯一机器规则见 `policy/policy.json`，执行规则见 `references/切页与状态切换原则.md`。
 
-1. **硬性底线（最高优先级，代码门禁必拦，破了不交付）**
-   - **课件内容严格以逐字稿为准，严禁杜撰稿外知识点**：逐字稿（脚本）里没有的教学内容，不得自行补写；严禁新增稿外释义、译文、提问、答案、板书、总结结论或稿外口播（含封面/环节页自编开场白、过渡句）；范例和母版只提供样式，不提供本课内容。原稿 `【】` 未指定时，仅允许从当前口播原话中提炼**最多 2 个**短花字（≤12 字）与第三环节 1 块收束板书，超出或脱离原稿内容一律拦截。
-   - **备注双向逐字一致**：录音稿/逐字稿口播既不无声吞句，也不多编改写；演讲者备注必须逐字取自原稿且无 `【】` 残留。
-   - **可编辑且干净**：正文/释义/表格/板书全部为原生可编辑对象；清除默认占位框（`单击此处添加`、`vv` 等）。
-   - **画面干净可读**：花字与板子不遮盖正文文字、不飞出 960×540 画布，组件不等比压扁变形。
-2. **教学与审美灵活区（不搞死板一票否决）**
-   - 字号微调、对齐习惯、增量微变续页（保留大部分底图元素仅换高亮/增词条/出原稿 `【】` 指定板书是视频课件的常态）、花字轻微压框边的叠层感、复杂示意图（如人物关系图/座位图）先用原生组件/表格搭骨架或留待教研微调，均按课型自然处理，只提示不硬拦。
-3. **机器易错点（已全部下沉至 `render_lesson.py` 代码兜底，AI 切勿手写参数干扰）**
-   - **严禁手传花字小字号或裸坐标**：花字原生字号、贴近锚点与正文行避让由引擎自动完成；
-   - **省略号自动跳过**：`marks` 跨 `……` 时引擎自动切分，绝不把省略号涂成色块；
-   - **原生组件零毁形**：`pin_moral`（`item10`）、`focus_note`（`item36`）、胶囊标签、L1–L3 层级标签与全部 37 个模板件（`item01`–`item37`）均由引擎按原生比例克隆。
+## 快速命令
 
----
-
-## 2. 四层按需调用机制（轻上下文、真范例参照）
-
-1. **薄核心规范（每次必读）**：读 [现行制作规范.md](references/现行制作规范.md)，规划各环节时只按需读对应薄卡（[01](references/rules/01-opening-reading.md) / [02](references/rules/02-study.md) / [03](references/rules/03-appreciation.md) / [04](references/rules/04-summary.md)）。
-2. **同级真课范例“先抽看 1 篇再动手”**：定级（L1/L2/L3）后，用 `python scripts/rsi_helper.py peer-example --level L3 --keyword 篇名关键词` 优先从工作区 `训练集/定稿ppt/`（或回退 `最新更多范例/`）抽 1 篇同级定稿 PPTX 的结构参考卡（看真实切页节奏、表格页与板书落位），不把几十页全量塞进上下文。
-3. **37 件原生组件库 + 原生表格直调**：对照 [整课规划协议](references/lesson-plan-schema.md) 与 [模板库索引](assets/小古文模板库/模板库.md) 直接按编号（`item01`–`item37`）或语义名调用；仅当原稿正文明确要求出表或正文嵌有多行多列对比表时才用 `type: "table"` 生成原生可编辑表格，古文通读的结构/情节脉络一律留在全文卷轴上用 `reading.label` 黄色结构花字，严禁改做成大表格。
-4. **`archive/` 历史教研库按需查字典**：平时常规课不加载 `archive/`；仅当遇到特殊元素（如表格、座位图、人物关系图、特殊典故板）或做课后复盘时，运行 `python scripts/rsi_helper.py archive-lookup 关键词` 查阅历史教研口径。
-
----
-
-## 3. 标准单课工作流（内循环 4 步）
-
-### 第一步：双源防漏清单 + 同级范例抽卡
 ```powershell
-# 1. 抽原稿极简防漏清单（录音逐句 + 【】画面指令 + 非括号表格）
-python scripts/harness_gate.py --checklist --recording 录音稿.md --transcript 逐字稿.pdf
-# 2. 抽 1 篇同级真课定稿参考卡
-python scripts/rsi_helper.py peer-example --level L3 --keyword 鸿门宴
+python scripts/lesson_compiler.py "逐字稿.md" "actions.json" --plan "render_plan.json" --trace "state_trace.json"
+python scripts/harness_gate.py "render_plan.json" --transcript "逐字稿.md" --recording "录音稿.md"
+python scripts/render_lesson.py "render_plan.json" "sample.pptx" --sample-pages
+powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "sample.pptx" "sample_png"
+python scripts/render_lesson.py "render_plan.json" "成品.pptx" --transcript "逐字稿.md" --recording "录音稿.md"
+powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "成品.pptx" "slides_png"
 ```
-*(若需细查 PDF 颜色层或 DOCX 底纹，可配合 `lesson_source.py inspect` 或 `read_source.py`。)*
 
-### 第二步：写出 `lesson_plan.json`
-以**视频分镜关键帧思维（视觉焦点一变即切页）**编排页面，但所有视觉变化**必须严格来源于原稿，严禁为凑切页自造花字或板书**：
-- 切页只依靠 **4 类原稿依据**：① 逐词标红/递增原稿词义；② 通读/串讲/品读按分句移动高亮刷条或虚线框；③ 切换新语段且原稿有引入句时先亮宽板再切分栏；④ 逐字稿 `【】` 明确要求的环节页、思考/交互提问、答案揭晓、花字、板书或表格分步出屏；
-- **严禁加戏与计划外花字上限**：严禁杜撰稿外释义、译文、提问、答案或板书；原稿 `【】` 未指定时，允许从口播原话提炼**最多 2 个**短花字与第三环节 1 块收束板书，其余靠分句移动高亮推进；备注必须逐字切分自原稿口播，不给封面/环节页自编开场白或过渡句；
-- 严守**音画焦点一致**（每页被高亮/标红的句子必须是该页口播正在讲的句子）。
-- 对照 [整课规划协议](references/lesson-plan-schema.md) 选用页型与 `item01`–`item37` 组件，**不手写字号与坐标**。默认直接推进生成，不停下让用户审长提纲。
+先读 `references/lesson-plan-schema.md`（内含完整可复制 `actions.json` 模板与字段速查）和 `references/现行制作规范.md`。渲染整课前建议用 `--sample-pages` 先出 4–6 张代表版式样页看实图；如需微调字号、行距、留白或衬条高度，写一份轻量 `layout_overrides.json` 传给 `--layout-overrides`（同版式族全局生效，不改动文字与切页）。`render_powerpoint.ps1` 使用位置参数 `"成品.pptx" "slides_png"`，默认仅输出逐页 PNG，不生成 PDF。
 
-### 第三步：防加戏底线门禁 + 通用引擎一键出稿
-```powershell
-# 正式出稿务必传入 --transcript（有录音稿时一并传 --recording），禁止加 --skip-gate 绕过门禁
-python scripts/render_lesson.py 工作目录/lesson_plan.json 成品.pptx --recording 录音稿.md --transcript 逐字稿.pdf
-```
-门禁会自动执行**双向口播校验**（拦截漏句、多编、改写与残标记）及**花字/板书/译文/提问防加戏校验**，全部通过后再由零剪贴板引擎生成可编辑 PPTX。
+有录音稿时，门禁参数统一使用 `--recording "录音稿.md"`；逐字稿使用 `--transcript "逐字稿.md"`。`reading_chain` 的 `node_notes` 必须将总述口播按节点切分（不得全堆在 `intro_note` 里而把古文原句填进 `node_notes`）；可选 `intro_note`/`outro_note` 单独生成无刷条、无标红、无花字的干净起止页。除封面和环节过渡页外，内容页备注必填。`reading`、`appreciation`、`study_wide` 单页高亮覆盖达到 85% 时，必须有原稿精确匹配的 `【高亮「完整原句」】`。全文品读默认使用干净的无框全文卷轴。原稿提供 `【词义板：...】` 时，研读词头须在清单中，且不同原文分句的词义逐词替换。
 
-### 第四步：标准单课默认验收（轻量快扫，1 轮闭环）
-按 [成品检查清单](references/final-review.md) 对已保存的课件运行 `course_review.py audit`，要求 **0 错误**。`[待核]` 是人工核查提示，不计入错误，不为清空提示重跑。原稿颜色或方括号含义不清时，按 `[提醒]` 对照原稿确认花字、板书和句译来源，不能自行补写。
+按环节需要再查 `references/rules/`。`render_plan.json` 兼容 `render_lesson.py` 的旧整课计划结构；`state_trace.json` 逐页记录动作、词条、标红、规则和母版来源。
 
-导出临时 PNG，优先看缩略图拼图，关键页抽检 **≤10 张**，覆盖封面、全文、首张通读、首次分栏释词和宽板、含板书/表格/花字的高风险页及总结。快扫压字、破版、漏表和标注错位，不把几十张原图读入上下文。单课只为硬伤集中修版重渲 **最多 1 次**，复查机器结果和受影响页即可。仍有硬伤就列明页码和依据，暂停交付。禁止为细微审美差异反复全课重渲。只有用户明确要求精查或终审时才做深度复核。检查后清理临时图，默认交付可编辑 PPTX，用户需要逐页预览时交付 PNG。
-
----
-
-## 4. 轻量 RSI 自进化闭环（外循环）
-
-当教研/用户在 AI 初稿上微调出最终定稿 PPTX 后，不靠填表打分，直接从真实改稿中沉淀经验：
-1. **采集真实改动**：运行 `python scripts/rsi_helper.py diff 初稿.pptx 人工定稿.pptx --output 工作目录/rsi_diff.json`，提取人工实际增删拆合的页面、补画的表格与挪动的组件。
-2. **归因分流（攒 1～2 节课执行一次）**：
-   - 偶发个人微调 → **忽略**，绝不写死进规范；
-   - 组件几何/解析缺陷 → **优先修代码**（`render_lesson.py` / `lesson_source.py`）；
-   - 高频新板式 → **补进模板库资产**；
-   - 连续出现 ≥2 次的教学共性 → 向用户提 **≤3 行规则提案**，经用户点头后写入 `references/`。
-3. **旧课小步回归**：每次修改引擎或规则后，重跑 2～3 节不同级别真课并跑 `package_skill.py` 校验引用完整性，确认旧课零退化后再合入。
-
----
-
-## 5. 环境与依赖
-详见 [安装与依赖.md](安装与依赖.md)：Windows 桌面版 PowerPoint、Python 3.10+、`pywin32`、`PyMuPDF`，并已安装 `霞鹜文楷 GB`、`江城圆体 500W` / `600W`、`澳声通拼音文楷Medium` 及 `澳声通拼音鼎楷-简` 字体（零剪贴板渲染，不占用 Windows 剪贴板）。
+环境依赖与后台自动更新说明见 [安装与依赖.md](安装与依赖.md)。

@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 LINK = re.compile(r'(?<!!)\]\(([^)]+)\)|!\[[^\]]*\]\(([^)]+)\)')
 REQUIRED_ASSETS = (
+    'policy/policy.json',
     'assets/母版/L1占位母版.pptx',
     'assets/母版/L2占位母版.pptx',
     'assets/母版/L3占位母版.pptx',
@@ -40,6 +41,7 @@ def check(root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--zip',type=Path)
+    p.add_argument('--root-name', default='classical-ppt-simple', help='ZIP 顶层目录名（默认 classical-ppt-simple）')
     arg = p.parse_args()
     root = Path(__file__).resolve().parents[1]
     check(root)
@@ -50,8 +52,8 @@ def main():
         with ZipFile(dest,'x',compression=ZIP_DEFLATED,compresslevel=3) as archive:
             for path in sorted(root.rglob('*')):
                 relative = path.relative_to(root)
-                if path.is_file() and not any(p.startswith('.') or p == '__pycache__' or p == 'sync.log' for p in relative.parts):
-                    archive.write(path,Path(root.name)/relative)
+                if path.is_file() and not any(p.startswith('.') or p == '__pycache__' or p.endswith('.log') for p in relative.parts):
+                    archive.write(path, Path(arg.root_name) / relative)
     print('包内 Markdown 本地引用均可解析')
 
 

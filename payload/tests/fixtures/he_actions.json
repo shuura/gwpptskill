@@ -1,0 +1,17 @@
+{
+  "level": "L1",
+  "title": "荷",
+  "third_section_title": "特点品读",
+  "actions": [
+    {"id": "cover", "type": "opening"},
+    {"id": "fulltext", "type": "fulltext", "text": "荷。"},
+    {"id": "reading", "type": "reading_chain", "nodes": ["池中种荷", "夏日开花", "或红或白", "荷梗直立", "荷叶形圆"], "text": "荷。"},
+    {"id": "study-section", "type": "section", "section_title": "语段研读"},
+    {"id": "word-or", "type": "study", "text": "或红或白", "highlight": "或红或白", "red_refs": ["或#1", "或#2"], "definitions": [{"id": "或", "word": "或", "meaning": "有的。"}]},
+    {"id": "narration", "type": "narration", "text": "池中种荷", "highlight": "池中种荷"},
+    {"id": "app-section", "type": "section", "section_title": "特点品读"},
+    {"id": "prompt", "type": "prompt", "question": "荷花有什么特点？"},
+    {"id": "summary-section", "type": "section", "section_title": "总结与收获"},
+    {"id": "summary", "type": "summary", "knowledge": ["或：有的。"], "takeaway": "花红白、梗直、叶圆、有节、有孔、有丝。"}
+  ]
+}

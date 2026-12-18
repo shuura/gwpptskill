@@ -16,6 +16,7 @@ import html
 import json
 import re
 import sys
+from lesson_policy import POLICY, content_errors, definition_headword
 
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？；])')
 CLAUSE_SPLIT_RE = re.compile(r'[，。；！？、：—\-\n\r]+')
@@ -184,7 +185,7 @@ def _plain_markup(text: str) -> str:
 
 
 def _cut_post_lesson(text: str) -> str:
-    return re.split(r'(?m)^\s*#*\s*(?:上集|中集|下集)?课后练习(?:\b|[：:])', text, maxsplit=1)[0]
+    return re.split(r'(?m)^\s*#*\s*(?:上集|中集|下集)?(?:课堂练习|课后练习)(?:\b|[：:])', text, maxsplit=1)[0]
 
 
 def _spoken_lines(text: str, *, pdf_pages=False) -> str:
@@ -421,6 +422,8 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     for idx, sl in enumerate(slides, 1):
         notes = (sl.get('notes', '') or '').replace('\u200b', '')
         all_notes_raw.append(notes)
+        if sl.get('type') not in POLICY['notes_policy']['required_except'] and not notes.strip():
+            errors.append(f'P{idx:02d} 内容页空 notes，必须挂载本页对应口播')
         if '【' in notes or '】' in notes:
             errors.append(f'P{idx:02d} 备注残留制作标记【】：{notes[:40]}')
         elif MARKER_RE.search(notes):
@@ -435,6 +438,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     marked = []
     tr_text = read_transcript_text(transcript_path, marked) if has_tr else ''
     tr_spoken = extract_transcript_spoken_text(tr_text) if has_tr else ''
+    errors.extend(content_errors(plan, _cut_post_lesson(tr_text)))
     rec_text = _spoken_lines(recording_path.read_text(encoding='utf-8-sig')) if has_rec else ''
 
     if not has_rec and not has_tr:
@@ -515,7 +519,11 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             )
         prev_fp = fp
 
-    # 2d. Soft Reminders: passage length sanity
+    # 2d. Soft Reminders: passage length sanity (respect explicit transcript 【出示「……」】 cues first)
+    tr_show_cjk = ''
+    if has_tr:
+        show_mks = [mk for mk in extract_transcript_markers(tr_text) if any(k in mk for k in ('出示', '展示', '呈现'))]
+        tr_show_cjk = norm_cjk(' '.join(show_mks))
     fulltext_len = max(
         (len(''.join(s.get('paragraphs', []))) for s in slides if s.get('type') == 'fulltext'),
         default=999,
@@ -528,8 +536,9 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             body_txt = sl.get('original', '').strip()
             if body_txt:
                 han_cnt = sum(1 for ch in body_txt if '\u4e00' <= ch <= '\u9fff')
-                if han_cnt < 25:
-                    warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {han_cnt} 个汉字（“{body_txt}”），语段研读禁止只放孤句，60～140字单段文请按 35～65 汉字拆成 2～3 大块，多段文按自然段入板')
+                explicitly_shown = bool(tr_show_cjk and norm_cjk(body_txt) and norm_cjk(body_txt) in tr_show_cjk)
+                if han_cnt < 25 and not explicitly_shown:
+                    warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {han_cnt} 个汉字（“{body_txt}”），且未见逐字稿明确【出示】该短句；如逐字稿未划定范围，建议按 35～65 汉字语意块或自然段入板')
 
     # 3. Hard Gate + Reminders against transcript 【】 cues (anti-fabrication for callouts/boards/Q&A/translations)
     if has_tr:
@@ -577,8 +586,6 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         board_payload_cjk = norm_cjk(' '.join(board_specific_payloads + marked))
         # A generic board cue without payload can authorize boards whose text comes from the transcript
         used_generic_callouts: set[str] = set()
-        # Unplanned callouts strictly grounded in spoken transcript are capped at 2 unique items per lesson
-        MAX_UNPLANNED_CALLOUTS = 2
         unplanned_callouts: set[str] = set()
         # Each slot represents a board, not the number of progressive reveals on it.
         generic_boards: list[tuple[int, str, str, str]] = []
@@ -602,7 +609,11 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             # 3a. Callouts & reading structure labels
             co_texts = []
             if sl.get('label'):
-                co_texts.append(str(sl['label']))
+                lb = str(sl['label']).strip()
+                # 通读结构花字：原稿常写作【板书：A → B → C】，逐段拆成黄色结构花字时也算有据
+                if not (stype == 'reading' and board_payload_cjk
+                        and _text_grounded_in(lb, board_payload_cjk, min_ratio=0.9)):
+                    co_texts.append(lb)
             raw_co = sl.get('callouts') or sl.get('callout')
             if raw_co:
                 for it in (raw_co if isinstance(raw_co, list) else [raw_co]):
@@ -613,16 +624,6 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     continue
                 if callout_payload_cjk and _text_grounded_in(ct, callout_payload_cjk, min_ratio=0.5):
                     continue
-                if callout_generic_slots > 0 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
-                    used_generic_callouts.add(norm_cjk(ct))
-                    if len(used_generic_callouts) <= callout_generic_slots:
-                        continue
-                # Allow up to 2 unplanned short callouts per lesson ONLY when strictly grounded in spoken transcript
-                if len(norm_cjk(ct)) <= 12 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
-                    cn = norm_cjk(ct)
-                    if cn in unplanned_callouts or len(unplanned_callouts) < MAX_UNPLANNED_CALLOUTS:
-                        unplanned_callouts.add(cn)
-                        continue
                 fab_callouts.append((idx, stype, ct))
 
             # 3b. Boards / focus_note / title_note / sequence_cards
@@ -826,8 +827,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     for sl in slides:
         if sl.get('type') == 'study_split' and sl.get('header') != '释义':
             for d in sl.get('definitions', []):
-                dt = d['text'] if isinstance(d, dict) else str(d)
-                hw = re.split(r'[：:（(]', dt.strip(), maxsplit=1)[0].strip()
+                hw = definition_headword(d)
                 if hw and len(hw) <= 4 and hw not in taught_headwords:
                     taught_headwords.append(hw)
     summary_slides = [sl for sl in slides if sl.get('type') == 'summary']

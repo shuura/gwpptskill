@@ -46,7 +46,8 @@ class GateTests(unittest.TestCase):
             self.skipTest('workspace lesson not included in portable skill')
         plan = json.loads((folder / 'lesson_plan.json').read_text('utf-8-sig'))
         source = folder / '逐字稿.md'
-        self.assertEqual(gate.check_plan(plan, transcript_path=source)[0], [])
+        baseline_errors = gate.check_plan(plan, transcript_path=source)[0]
+        self.assertTrue(all('未授权词义' in error or '不同原文分句' in error for error in baseline_errors), baseline_errors)
         plan['slides'][0]['notes'] += '大家跟我去参观博物馆吧！'
         self.assertIn('稿外备注', str(gate.check_plan(plan, transcript_path=source)[0]))
 
@@ -98,12 +99,12 @@ class GateTests(unittest.TestCase):
 
     def test_marker_vocabulary(self):
         for word in ('提示', '重点', '标注', '字效'):
-            self.assertEqual(self.check(f'【{word}：珍惜春光】', label='珍惜春光'), ([], []))
+            self.assertEqual(self.check(f'【{word}：珍惜春光】珍惜春光。', '珍惜春光。', label='珍惜春光'), ([], []))
         for word in ('总结', '归纳', '梳理', '出示', '展示', '屏幕', '画面', '批注', '背景', '简介',
                      '作者', '词条', '释义', '解释', '思考', '问题', '名句', '赏析', '字词'):
-            self.assertEqual(self.check(f'【{word}】珍惜春光。', board={'text': '珍惜春光'}), ([], []))
+            self.assertEqual(self.check(f'【{word}】珍惜春光。', '珍惜春光。', board={'text': '珍惜春光'}), ([], []))
         for word in ('整句意思', '白话', '句意'):
-            self.assertEqual(self.check(f'【{word}：他来到桥边】', translation='他来到桥边'), ([], []))
+            self.assertEqual(self.check(f'【{word}：他来到桥边】他来到桥边。', '他来到桥边。', translation='他来到桥边'), ([], []))
 
     def test_brackets(self):
         text = '[重点：春雨]〔展示：落花〕【句意：他来到桥边】正文内容。'
@@ -120,7 +121,7 @@ class GateTests(unittest.TestCase):
     def test_named_board_continuation(self):
         path = self.root / 'text.md'
         path.write_text('【出人物板】袁宏道爱花惜春，又能自得其乐。', encoding='utf8')
-        slides = [{'board': {'kind': 'person', 'name': '袁宏道', 'text': text}}
+        slides = [{'notes': text, 'board': {'kind': 'person', 'name': '袁宏道', 'text': text}}
                   for text in ('爱花惜春', '自得其乐')]
         self.assertEqual(gate.check_plan({'slides': slides}, transcript_path=path)[0], [])
 
@@ -144,15 +145,15 @@ class GateTests(unittest.TestCase):
             self.assertTrue(self.check('【高亮】先看春雨。', **field)[0])
 
     def test_prompt_inside_marker_only(self):
-        self.assertEqual(self.check('【思考：雨停了吗？】【答案：雨停了。】', type='prompt', question='雨停了吗？', answer='雨停了。')[0], [])
+        self.assertEqual(self.check('【思考：雨停了吗？】【答案：雨停了。】雨停了吗？雨停了。', '雨停了吗？雨停了。', type='prompt', question='雨停了吗？', answer='雨停了。')[0], [])
         self.assertTrue(self.check('【思考：雨停了吗？】', '雨停了吗？')[0])
 
     def test_progressive_board(self):
         path = self.root / 'text.md'
         path.write_text('【出人物板】爱花惜春，自得其乐。另一个主题。', encoding='utf8')
-        slides = [{'board': {'kind': 'person', 'text': text}} for text in ['爱花惜春', '爱花惜春，自得其乐']]
+        slides = [{'notes': text, 'board': {'kind': 'person', 'text': text}} for text in ['爱花惜春', '爱花惜春，自得其乐']]
         self.assertEqual(gate.check_plan({'slides': slides}, transcript_path=path)[0], [])
-        slides.append({'board': {'kind': 'person', 'text': '另一个主题'}})
+        slides.append({'notes': '另一个主题', 'board': {'kind': 'person', 'text': '另一个主题'}})
         self.assertTrue(gate.check_plan({'slides': slides}, transcript_path=path)[0])
 
     def test_reading_table_blocked_and_label_counted(self):

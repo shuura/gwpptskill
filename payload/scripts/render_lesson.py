@@ -212,7 +212,7 @@ def clone_textbox(dst_slide, src_sh):
     return dst
 
 
-def set_text_box(sh, text, *, font=BODY, size=24, line=None, align=1, indent=0, color=DARK, anchor=1, after=0, bold=0):
+def set_text_box(sh, text, *, font=BODY, size=24, line=None, line_multiple=None, align=1, indent=0, color=DARK, anchor=1, after=0, bold=0):
     tf = sh.TextFrame2
     for attr, val in (('AutoSize', 0), ('WordWrap', -1)):
         try:
@@ -235,10 +235,15 @@ def set_text_box(sh, text, *, font=BODY, size=24, line=None, align=1, indent=0, 
     pf.Alignment = align
     pf.LeftIndent = pf.RightIndent = 0
     pf.FirstLineIndent = indent
-    pf.LineRuleBefore = pf.LineRuleAfter = pf.LineRuleWithin = 0
+    pf.LineRuleBefore = pf.LineRuleAfter = 0
     pf.SpaceBefore = 0
     pf.SpaceAfter = after
-    pf.SpaceWithin = line if line is not None else round(size * 1.45, 1)
+    if line_multiple is not None:
+        pf.LineRuleWithin = -1
+        pf.SpaceWithin = round(float(line_multiple), 2)
+    else:
+        pf.LineRuleWithin = 0
+        pf.SpaceWithin = line if line is not None else round(size * 1.45, 1)
     try:
         sh.TextFrame.TextRange.ParagraphFormat.HangingPunctuation = 0
     except Exception:
@@ -318,7 +323,7 @@ def _layout_metrics(sh, full):
         if lr_within == 0 and sw_val > 0:
             line_pitch = sw_val
         else:
-            line_pitch = size * 1.35 * max(0.8, sw_val or 1.0)
+            line_pitch = size * 1.20 * max(0.8, sw_val or 1.0)
     except Exception:
         lr_within, sw_val, line_pitch = 0, size * 1.45, size * 1.45
     line_pitch = max(size * 1.12, line_pitch)
@@ -380,9 +385,7 @@ def char_boxes(sh, indices=None, *, full=None, line_edges=False):
             indices.update((a, end - 1))
     rel_boxes = _CHAR_BOXES_CACHE.setdefault(key, {})
     char = None
-    # Pixel-calibrated across PowerPoint exports (18.5pt-26pt, 1.2x-1.62x leading, SpaceAfter=0..8):
-    # (glyph_center - BoundTop) = 0.65 * line_pitch - 0.20 * size  (max error <= 0.35pt on every line)
-    cy_offset = 0.65 * line_pitch - 0.20 * size
+    cy_offset = line_pitch - 0.78 * size
     boxes = [None] * len(full)
     if indices is None:
         indices = range(len(full))
@@ -465,8 +468,8 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
     )
 
     def format_body(sz, lr):
-        set_text_box(sh, text, font=BODY, size=sz, line=round(sz * lr, 1),
-                     align=1, indent=sz * 2, anchor=1)
+        set_text_box(sh, text, font=BODY, size=sz, line_multiple=lr,
+                     align=4, indent=sz * 2, anchor=1)
 
     cached_layout = _LAYOUT_CACHE.get(layout_key)
     if cached_layout is not None:
@@ -481,7 +484,7 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
     fitting = 0
     set_geometry(sh, base_x, avail_top, base_w, avail_h)
     for sz in sz_cands:
-        if fitting >= 2 or (best and best[0] <= fitting * 18.0):
+        if best and best[0] < 10000.0 and (fitting >= 2 or best[0] <= fitting * 18.0):
             break
         lr = line_ratio_fn(sz)
         sh.Width = base_w
@@ -503,6 +506,11 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
                 continue
             lines = native_lines(sh)
             score = floor
+            if len(lines) >= 2:
+                last_text = lines[-1].Text.strip()
+                last_han = sum(char.isalnum() for char in last_text)
+                score += 10000.0 if last_han <= 1 else 0.0
+                score += 60.0 if last_han == 2 else 0.0
             if len(lines) >= 3:
                 rights = [line.BoundLeft + line.BoundWidth for line in lines[:-1]]
                 last = len(lines[-1].Text.strip())
@@ -653,7 +661,94 @@ def _frame_rects_for_span(all_lines, sel_lines, font_size):
     return rects
 
 
-def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜', frame_proto=None):
+DEFAULT_BRUSH_HEIGHT_RATIO = 0.95
+
+LAYOUT_OVERRIDE_FAMILIES = (
+    'global', 'fulltext', 'reading', 'study_split', 'study_wide', 'appreciation', 'summary',
+)
+LAYOUT_OVERRIDE_BOUNDS = {
+    'brush_height_ratio': (0.85, 1.15),
+    'font_size_delta': (-4.0, 4.0),
+    'line_spacing_delta': (-0.15, 0.20),
+    'body_y_offset': (-24.0, 24.0),
+    'cite_bottom_pad': (18.0, 56.0),
+}
+
+
+def validate_layout_overrides(raw):
+    """Validate optional aesthetic overrides JSON (never mutates text or slide paging)."""
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('layout_overrides 必须为 JSON 对象')
+    cleaned = {}
+    for family, cfg in raw.items():
+        if family not in LAYOUT_OVERRIDE_FAMILIES:
+            raise ValueError(f'layout_overrides 不支持的版式族：{family}')
+        if not isinstance(cfg, dict):
+            raise ValueError(f'layout_overrides.{family} 必须为对象')
+        fam_clean = {}
+        for key, val in cfg.items():
+            if key not in LAYOUT_OVERRIDE_BOUNDS:
+                raise ValueError(f'layout_overrides.{family} 不支持的参数：{key}')
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f'layout_overrides.{family}.{key} 必须为数字')
+            lo, hi = LAYOUT_OVERRIDE_BOUNDS[key]
+            fval = float(val)
+            if not (lo <= fval <= hi):
+                raise ValueError(f'layout_overrides.{family}.{key}={fval} 超出安全范围 [{lo}, {hi}]')
+            fam_clean[key] = fval
+        if fam_clean:
+            cleaned[family] = fam_clean
+    return cleaned
+
+
+def select_sample_slides(slides):
+    """Select 1 representative slide per layout family for rapid visual polish (~4-6 slides)."""
+    chosen = []
+    seen_idx = set()
+
+    def _pick(predicate):
+        for idx, spec in enumerate(slides, 1):
+            if idx not in seen_idx and predicate(spec):
+                chosen.append((idx, spec))
+                seen_idx.add(idx)
+                return True
+        return False
+
+    # Always include fulltext first so reading / reuse_fulltext slides have fulltext_slide available
+    _pick(lambda s: s.get('type') == 'fulltext')
+    if not _pick(lambda s: s.get('type') == 'reading' and not s.get('reading_intro') and (s.get('focus') or s.get('marks') or s.get('highlight'))):
+        _pick(lambda s: s.get('type') == 'reading')
+    if not _pick(lambda s: s.get('type') == 'study_wide' and (s.get('marks') or s.get('highlight'))):
+        _pick(lambda s: s.get('type') == 'study_wide')
+    if not _pick(lambda s: s.get('type') == 'study_split' and (s.get('marks') or s.get('highlight')) and s.get('definitions')):
+        _pick(lambda s: s.get('type') == 'study_split')
+    # Cover both bottom-board appreciation and framed/marked appreciation if present
+    _pick(lambda s: s.get('type') == 'appreciation' and (s.get('board') or s.get('focus_note')))
+    _pick(lambda s: s.get('type') == 'appreciation' and (s.get('require_green_frame') or s.get('marks')))
+    _pick(lambda s: s.get('type') == 'summary')
+    return chosen
+
+
+def brush_rect(line, font_size, fixed_offset=False, height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO):
+    x, top, right, bottom = line
+    height = font_size * float(height_ratio)
+    padding = max(3.5, font_size * 0.12)
+    width = right - x + padding * 2
+    center_fraction = 0.5
+    if fixed_offset:
+        upper, lower, offset, alpha = 438 / 628, 206 / 628, min(width / 2, 42333 / 12700), 0.25
+        first_area = (width - offset) * upper
+        second_area = (width - offset) * (1 - lower)
+        overlap_area = max(0, width - 2 * offset) * (upper - lower)
+        mass = alpha * (first_area + second_area) - alpha ** 2 * overlap_area
+        moment = alpha * (first_area * upper / 2 + second_area * (1 + lower) / 2) - alpha ** 2 * overlap_area * (upper + lower) / 2
+        center_fraction = moment / mass
+    return x - padding, (top + bottom) / 2 - height * center_fraction, width, height
+
+
+def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜', frame_proto=None, height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO):
     """Add native brush highlights or master's native orange dashed frames behind text_sh."""
     if not marks_spec:
         return []
@@ -681,8 +776,8 @@ def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜
                 rects = _frame_rects_for_span(all_lines, lines, font_size)
                 brush_id = None
             else:
-                rects = [(x - 1, (y + b - h) / 2, r - x + 2, h) for x, y, r, b in lines for h in [max(16.0, (b - y) * 1.02)]]
                 brush_id = BRUSH_ID.get(color, 40)
+                rects = [brush_rect(line, font_size, fixed_offset=True, height_ratio=height_ratio) for line in lines]
             for rect in rects:
                 idx += 1
                 if mode == 'frame':
@@ -1070,7 +1165,21 @@ def place_structure_label(label, text, rects, blocked):
             continue
         label.Left, label.Top = x - ox, y - oy
         return
-    # Fallback: place near bottom right of selection inside canvas
+    # Fallback: dense full text leaves no gap beside the passage. Scan the scroll for the
+    # nearest blank spot that covers no body text instead of forcing an overlap.
+    cy0 = (top + bottom) / 2
+    cx0 = (left + right) / 2
+    grid = []
+    for gy in range(70, int(482 - h) + 1, 4):
+        for gx in range(62, int(898 - w) + 1, 6):
+            bb = (gx, gy, gx + w, gy + h)
+            if any(overlap(bb, o, 1) for o in blocked):
+                continue
+            grid.append((math.hypot((gx + w / 2 - cx0) * 0.6, gy + h / 2 - cy0), gx, gy))
+    if grid:
+        _, gx, gy = min(grid)
+        label.Left, label.Top = gx - ox, gy - oy
+        return
     label.Left = max(65, min(895 - w, left)) - ox
     label.Top = max(72, min(480 - h, bottom + 4)) - oy
 
@@ -1371,6 +1480,10 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
             card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
             if not body_str or (ink_height(card) <= nh - 16):
                 break
+        if body_str and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(card)) <= 1:
+            set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=2, indent=0, anchor=3)
+            card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
+            card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
 
     elif btype == 'question_bar':
         # item03 = P4 ID 15 (提问横条)
@@ -1454,6 +1567,8 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
             set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, color=DARK, anchor=3)
             if ink_height(tb) <= bh - 24:
                 break
+        if body_str and not b.get('title') and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(tb)) <= 1:
+            set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=2, indent=0, color=DARK, anchor=3)
         if b.get('title'):
             p1 = tb.TextFrame2.TextRange.Paragraphs.Item(1)
             p1.Font.Fill.ForeColor.RGB = RED
@@ -1556,13 +1671,29 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         if txt_sh is None:
             txt_sh = slide.Shapes.AddTextbox(1, bx + 76.0, by + 18.0, bw - 96.0, bh - 24.0)
         txt_sh.Name = '板子｜点题正文'
-        set_geometry(txt_sh, bx + 76.0, by + 18.0, bw - 96.0, bh - 24.0)
         body_txt = b.get('text', '')
-        for fsz in (22, 20, 18.5, 17):
-            set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
-                         align=2 if len(body_txt) <= 22 else 1, indent=0, color=DARK, anchor=3)
-            if ink_height(txt_sh) <= bh - 24.0:
-                break
+        norm_body = normalize(body_txt)
+        sym_x, sym_w = bx + 64.0, bw - 112.0  # centered on card [bx+16, bx+bw] while clearing top-left icon
+        ml_x, ml_w = bx + 76.0, bw - 96.0
+        placed_single = False
+        if norm_body and '\r' not in norm_body:
+            set_geometry(txt_sh, sym_x, by + 18.0, sym_w, bh - 24.0)
+            for fsz in (22, 20, 18.5):
+                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                             align=2, indent=0, color=DARK, anchor=3)
+                if len(native_lines(txt_sh)) <= 1 and ink_height(txt_sh) <= bh - 24.0:
+                    placed_single = True
+                    break
+        if not placed_single:
+            set_geometry(txt_sh, ml_x, by + 18.0, ml_w, bh - 24.0)
+            for fsz in (22, 20, 18.5, 17):
+                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                             align=1, indent=0, color=DARK, anchor=3)
+                if ink_height(txt_sh) <= bh - 24.0:
+                    break
+            if norm_body and '\r' not in norm_body and len(native_lines(txt_sh)) <= 1:
+                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                             align=2, indent=0, color=DARK, anchor=3)
 
     elif btype == 'reading_frame':
         # item37 = P6 ID 16 (全文通读·虚线框)
@@ -1696,15 +1827,46 @@ def _visual_ink_right(sh):
     return left + _INK_RIGHT_CACHE[key]
 
 
-def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0):
-    """Anchor '——选自《……》' to the bottom-right inner edge of its containing board/frame."""
+def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0, body_sh=None):
+    """Anchor '——选自《……》' to body text's visual rightmost ink edge (fallback to board inner right)."""
     mark = cite_sh.TextFrame2.TextRange
     cite_ink_r = _visual_ink_right(cite_sh)
-    target_right = board_left + board_width - right_pad
+    board_limit = board_left + board_width - right_pad
+    target_right = board_limit
+    if body_sh is not None:
+        try:
+            body_ink_r = _visual_ink_right(body_sh)
+            if body_ink_r > board_left + board_width * 0.50:
+                target_right = min(board_limit, body_ink_r)
+        except Exception:
+            pass
     shift = target_right - cite_ink_r
     if mark.BoundLeft + shift < board_left + 16.0:
         shift = (board_left + 16.0) - mark.BoundLeft
     cite_sh.Left += shift
+
+
+def place_frame_citation(cite_sh, frame_l, frame_t, frame_w, frame_h, *, right_pad=42.0, body_sh=None, border_inset=16.0, bottom_pad_override=None):
+    """Align citation horizontally to body right ink edge and vertically so bottom breathing space matches right inner space."""
+    align_citation_to_board(cite_sh, frame_l, frame_w, right_pad=right_pad, body_sh=body_sh)
+    cite_ink_r = _visual_ink_right(cite_sh)
+    right_inner_gap = max(20.0, (frame_l + frame_w - border_inset) - cite_ink_r)
+    if bottom_pad_override is not None:
+        target_bot_gap = float(bottom_pad_override)
+    else:
+        target_bot_gap = max(32.0, min(44.0, right_inner_gap * 0.92))
+    _, cite_ink_t, _, cite_ink_b = ink_box(cite_sh)
+    desired_ink_b = (frame_t + frame_h - border_inset) - target_bot_gap
+    shift_y = desired_ink_b - cite_ink_b
+    if body_sh is not None:
+        try:
+            body_ink_b = ink_box(body_sh)[3]
+            min_ink_t = body_ink_b + 14.0
+            if cite_ink_t + shift_y < min_ink_t:
+                shift_y = min_ink_t - cite_ink_t
+        except Exception:
+            pass
+    cite_sh.Top += shift_y
 
 
 def align_citation(cite_sh, body_sh, box_left, box_width):
@@ -1742,7 +1904,7 @@ def base_slide_source(level, spec):
     if stype in ('prompt', 'table', 'board'):
         return SHARED, 1
     if stype == 'appreciation':
-        return LEVEL_MASTERS['L1'], 29
+        return LEVEL_MASTERS['L1'], 30
     if stype == 'summary':
         return SHARED, 16
     raise ValueError(f'不支持的页型：{stype}')
@@ -1760,7 +1922,7 @@ def resolve_reading_marks(level, spec):
         item['mode'] = 'frame' if level == 'L3' else 'brush'
         item.setdefault('color', spec.get('color', 'orange'))
         return [item]
-    raw = spec.get('marks') or []
+    raw = spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else [])
     if not raw:
         return []
     items = [dict(m) if isinstance(m, dict) else {'text': m} for m in raw]
@@ -1937,7 +2099,7 @@ def collect_slide_injections(plan, level):
             app_fulltext = bool(
                 spec.get('no_frame')
                 or spec.get('reuse_fulltext')
-                or (ft_norm and len(app_full) >= 130 and normalize(app_full).strip() == ft_norm)
+                or (ft_norm and normalize(app_full).strip() == ft_norm and not spec.get('require_green_frame'))
                 or '通读' in str(spec.get('section', '') or '')
             )
             if app_fulltext:
@@ -1969,7 +2131,7 @@ def collect_slide_injections(plan, level):
 
 
 class LessonRenderer:
-    def __init__(self, app, level, meta, *, can_park=False, shared_deck=None):
+    def __init__(self, app, level, meta, *, can_park=False, shared_deck=None, layout_overrides=None):
         require(level in LEVEL_MASTERS, f'不支持的级别：{level}（应为 L1/L2/L3）')
         self.app = app
         self.level = level
@@ -1977,12 +2139,38 @@ class LessonRenderer:
         self.meta = meta
         self.can_park = can_park
         self.shared_deck = shared_deck
+        self.layout_overrides = validate_layout_overrides(layout_overrides)
         self._tpl_cache = {}        # (resolved_source, page) -> parked template slide
         self._parked_count = 0
         self._pre_slide = None      # Active pre-scaffolded slide during Stage 3
         self.fulltext_slide = None  # Cached unmarked fulltext slide for reading reuse
         self.reading_cache = {}     # Cached multi-page reading slides by page_key
         self.state_map = []
+
+    def _ovr(self, family, key, default=None):
+        fam = self.layout_overrides.get(family, {})
+        if key in fam:
+            return fam[key]
+        return self.layout_overrides.get('global', {}).get(key, default)
+
+    def _brush_ratio(self, family=None):
+        if family:
+            val = self._ovr(family, 'brush_height_ratio', None)
+            if val is not None:
+                return float(val)
+        return float(self.layout_overrides.get('global', {}).get('brush_height_ratio', DEFAULT_BRUSH_HEIGHT_RATIO))
+
+    def _shift_sz_cands(self, family, cands):
+        delta = self._ovr(family, 'font_size_delta', 0.0)
+        if not delta:
+            return cands
+        return tuple(max(13.0, min(36.0, round(float(c) + delta, 1))) for c in cands)
+
+    def _shift_line_fn(self, family, fn):
+        delta = self._ovr(family, 'line_spacing_delta', 0.0)
+        if not delta:
+            return fn
+        return lambda x: max(1.15, min(1.65, fn(x) + delta))
 
     def _page_from(self, deck, source, page):
         """Return active Stage-3 slide, or insert template slide once and duplicate in memory."""
@@ -2085,16 +2273,18 @@ class LessonRenderer:
         frame_h = frame_bot - frame_top
         max_body_h = (258.0 if author else 288.0) - (36.0 if citation else 0.0)
         set_geometry(body_sh, bx, 148.0, bw, max_body_h)
-        chosen_size, chosen_lr, chosen_after, h = 16.0, 1.44, 6.0, max_body_h
-        for size in (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16):
+        chosen_size, chosen_lr, chosen_after, h = 16.0, 1.30, 6.0, max_body_h
+        ft_cands = self._shift_sz_cands('fulltext', (30, 29, 28, 27, 26, 25, 24) if n_chars <= 55 else (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16))
+        ft_lr_delta = float(self._ovr('fulltext', 'line_spacing_delta', 0.0) or 0.0)
+        for size in ft_cands:
             base_after = 8.0 if (n_paras > 1 and size >= 20) else 5.0
-            set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=base_after)
+            set_text_box(body_sh, full, font=BODY, size=size, line_multiple=max(1.15, min(1.65, 1.30 + ft_lr_delta)), align=4, indent=size * 2, after=base_after)
             h = ink_height(body_sh)
             if h <= max_body_h:
-                chosen_size, chosen_lr, chosen_after = size, 1.44, base_after
+                chosen_size, chosen_lr, chosen_after = size, max(1.15, min(1.65, 1.30 + ft_lr_delta)), base_after
                 break
 
-        # When vertical space is generous, relax line spacing & paragraph spacing instead of packing text tightly
+        # When vertical space is generous, relax multiple line spacing flexibly around 1.35x (1.25~1.45)
         title_sz = max(21, min(30, round(chosen_size + 3)))
         author_sz = max(15.5, min(20, round(chosen_size * 0.78)))
         title_h = title_sz + 8.0
@@ -2105,15 +2295,16 @@ class LessonRenderer:
         gap_bc = (22.0 if chosen_size >= 22 else 16.0) if citation else 0.0
         non_body_h = title_h + gap_ta + author_h + gap_ab + gap_bc + cite_h
         generous_body_cap = min(max_body_h + 24.0, frame_h - non_body_h - 44.0)
-        for cand_lr, cand_after in ((1.72, 12.0), (1.64, 10.0), (1.56, 9.0), (1.50, 8.0), (1.44, chosen_after)):
+        for cand_lr, cand_after in ((1.45, 12.0), (1.40, 10.0), (1.35, 9.0), (1.30, 8.0), (1.25, chosen_after)):
+            adj_lr = max(1.15, min(1.65, cand_lr + ft_lr_delta))
             use_after = cand_after if n_paras > 1 else chosen_after
-            set_text_box(body_sh, full, font=BODY, size=chosen_size, line=round(chosen_size * cand_lr, 1), align=1, indent=chosen_size * 2, after=use_after)
+            set_text_box(body_sh, full, font=BODY, size=chosen_size, line_multiple=adj_lr, align=4, indent=chosen_size * 2, after=use_after)
             cand_h = ink_height(body_sh)
             if cand_h <= generous_body_cap:
-                chosen_lr, chosen_after, h = cand_lr, use_after, cand_h
+                chosen_lr, chosen_after, h = adj_lr, use_after, cand_h
                 break
         else:
-            set_text_box(body_sh, full, font=BODY, size=chosen_size, line=round(chosen_size * chosen_lr, 1), align=1, indent=chosen_size * 2, after=chosen_after)
+            set_text_box(body_sh, full, font=BODY, size=chosen_size, line_multiple=chosen_lr, align=4, indent=chosen_size * 2, after=chosen_after)
             h = ink_height(body_sh)
 
         # Optical horizontal ink centering inside 960pt canvas
@@ -2124,7 +2315,8 @@ class LessonRenderer:
         # Optical vertical centering of the entire (title + author + body + citation) group at 46:54
         group_h = non_body_h + h
         slack = max(0.0, frame_h - group_h)
-        group_top = max(84.0, frame_top + slack * 0.46)
+        ft_y_off = float(self._ovr('fulltext', 'body_y_offset', 0.0) or 0.0)
+        group_top = max(80.0, min(frame_bot - group_h, frame_top + slack * 0.46 + ft_y_off))
 
         set_geometry(title_sh, 180.0, group_top, 600.0, title_h)
         set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
@@ -2193,8 +2385,8 @@ class LessonRenderer:
             bx, bw = (146.0, 668.0) if n_chars <= 75 else ((122.0, 716.0) if n_chars <= 160 else (100.0, 760.0))
             body_top, body_max_h = (136, 304) if has_author else (118, 324)
             set_geometry(body_sh, bx, body_top, bw, body_max_h)
-            for size in (25, 24, 22, 20, 19, 18, 16.5, 15.5, 14.5):
-                set_text_box(body_sh, full, font=BODY, size=size, line=round(size * 1.44, 1), align=1, indent=size * 2, after=5)
+            for size in ((30, 29, 28, 27, 26, 25, 24) if n_chars <= 55 else (25, 24, 22, 20, 19, 18, 16.5, 15.5, 14.5)):
+                set_text_box(body_sh, full, font=BODY, size=size, line_multiple=1.35 if size >= 19 else 1.28, align=4, indent=size * 2, after=5)
                 h = ink_height(body_sh)
                 if h <= body_max_h:
                     break
@@ -2268,7 +2460,7 @@ class LessonRenderer:
 
         marks_spec = resolve_reading_marks(self.level, spec)
         mark_prefix = '通读｜刷条｜' if self.level in ('L1', 'L2') else '通读｜结构框｜'
-        rects = apply_marks(s, material, body_sh, marks_spec, prefix=mark_prefix, frame_proto=frame_proto)
+        rects = apply_marks(s, material, body_sh, marks_spec, prefix=mark_prefix, frame_proto=frame_proto, height_ratio=self._brush_ratio('reading'))
         if frame_proto is not None:
             frame_proto.Delete()
 
@@ -2347,44 +2539,54 @@ class LessonRenderer:
         n_orig = len(orig_text)
         pad_mode = spec.get('padding') or self.meta.get('padding', 'normal')
         if n_orig <= 38:
-            sz_cands = (25, 24, 23, 22, 20)
+            sz_cands = (30, 29, 28, 27, 26, 25, 24)
+        elif n_orig <= 65:
+            sz_cands = (27, 26, 25, 24, 23, 22)
         elif n_orig <= 75:
             sz_cands = (23, 22, 21, 20, 18.5)
         elif n_orig <= 105:
             sz_cands = (20, 19, 18, 17, 15.5)
         else:
             sz_cands = (18.5, 17.5, 16.5, 15, 14)
+        sz_cands = self._shift_sz_cands('study_split', sz_cands)
         ox, ow, sz, actual_h = smart_left_layout(
             orig_sh, orig_text,
             frame_left=frame_l, frame_width=frame_w, frame_top=frame_t, frame_height=base_frame_h,
-            top_reserve=38.0, bottom_reserve=72.0, min_side_pad=32.0,
+            top_reserve=36.0, bottom_reserve=96.0, min_side_pad=32.0,
             max_fill_ratio=0.81 if n_orig <= 75 else 0.83,
             sz_cands=sz_cands,
-            line_ratio_fn=lambda x: 1.56 if x >= 24 else (1.48 if x >= 22 else 1.42),
+            line_ratio_fn=self._shift_line_fn('study_split', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
             width_deltas=(0.0, -6.0),
             padding=pad_mode,
         )
         # If a long passage needs more vertical room than the default master left frame, grow frame downward
-        needed_h = actual_h + 112.0
+        needed_h = actual_h + 136.0
         frame_h = min(414.0, max(base_frame_h, needed_h))
         if frame_h > base_frame_h + 1.0:
             set_geometry(left_board, frame_l, frame_t, frame_w, frame_h)
-        # Citation anchored strictly to bottom-right of left board (moves down automatically if board grows)
-        cite_y = frame_t + frame_h - 60.0
-        body_band_top = frame_t + 26.0
-        body_band_h = max(actual_h, (cite_y - 12.0) - body_band_top)
-        orig_top = body_band_top + max(6.0, (body_band_h - actual_h) * 0.46)
+        # Citation anchored cleanly inside bottom-right of left board with generous bottom breathing room
+        cite_bot_pad = self._ovr('study_split', 'cite_bottom_pad', None)
+        cite_y = frame_t + frame_h - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 76.0)
+        inner_top = frame_t + 24.0
+        avail_bot = cite_y - 14.0
+        y_off = float(self._ovr('study_split', 'body_y_offset', 0.0) or 0.0)
+        ideal_top = frame_t + (frame_h - actual_h) * 0.5 - 14.0 + y_off
+        if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
+            orig_top = ideal_top
+        else:
+            body_band_h = max(actual_h, avail_bot - inner_top)
+            orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
         set_geometry(orig_sh, ox, orig_top, ow, actual_h + 8.0)
 
-        # Citation at bottom-right of left board
+        # Citation aligned to body text's visual rightmost ink edge with equalized bottom inner padding
         cite = spec.get('citation') or _default_lesson_citation(self.meta)
         cite_sh = s.Shapes.Item('研读｜出处')
         set_geometry(cite_sh, frame_l + 24.0, cite_y, frame_w - 60.0, 28)
         set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-        align_citation_to_board(cite_sh, frame_l, frame_w, right_pad=36.0)
+        place_frame_citation(cite_sh, frame_l, frame_t, frame_w, frame_h, right_pad=36.0, body_sh=orig_sh, bottom_pad_override=cite_bot_pad)
 
         # Highlights and red words on original text
-        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
+        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜', height_ratio=self._brush_ratio('study_split'))
         apply_red(orig_sh, spec.get('red', []))
 
         # Right board: syntax replacement OR definitions (supports both plain strings and {"text": ..., "category": ...})
@@ -2418,7 +2620,7 @@ class LessonRenderer:
             defs_sh = s.Shapes.Item('研读｜释义')
             set_geometry(defs_sh, 538, 212, 298, 196)
             for dsz in (24, 22, 20, 18.5, 17):
-                set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line=round(dsz * 1.50, 1), align=1, anchor=1)
+                set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line_multiple=1.35 if dsz >= 19 else 1.28, align=1, anchor=1, after=4 if len(defs_texts) > 1 else 0)
                 if not defs_texts or (ink_height(defs_sh) <= 190):
                     break
 
@@ -2485,18 +2687,19 @@ class LessonRenderer:
         show_cite = (not has_bottom_board) and spec.get('show_citation', True)
         orig_sh = by_id(s, 7)
         orig_sh.Name = '研读｜原文'
-        wide_cands = (26, 25, 24, 22, 20) if n_orig <= 50 else ((24, 23, 22, 20, 18.5) if n_orig <= 95 else (22, 21, 20, 18.5, 17))
-        max_frame_h = 268.0 if has_bottom_board else 352.0
+        wide_cands = (32, 30, 29, 28, 26, 25) if n_orig <= 50 else ((26, 25, 24, 22, 20) if n_orig <= 95 else (22, 21, 20, 18.5, 17))
+        wide_cands = self._shift_sz_cands('study_wide', wide_cands)
+        max_frame_h = 268.0 if has_bottom_board else 356.0
         set_geometry(board, 104.7, 116.2, 754.4, max_frame_h)
         tx, tw, sz, actual_h = smart_left_layout(
             orig_sh, orig_text,
             frame_left=104.7, frame_width=754.4, frame_top=116.2, frame_height=max_frame_h,
-            top_reserve=34.0 if has_bottom_board else 44.0,
-            bottom_reserve=34.0 if has_bottom_board else (78.0 if show_cite else 44.0),
+            top_reserve=34.0 if has_bottom_board else 42.0,
+            bottom_reserve=34.0 if has_bottom_board else (102.0 if show_cite else 44.0),
             min_side_pad=60.0,
             max_fill_ratio=0.83 if n_orig <= 110 else 0.85,
             sz_cands=wide_cands,
-            line_ratio_fn=lambda x: 1.60 if x >= 25 else 1.52,
+            line_ratio_fn=self._shift_line_fn('study_wide', lambda x: 1.40 if x >= 25 else (1.35 if x >= 22 else 1.28)),
             width_deltas=(0.0, -8.0, -16.0),
             padding=pad_mode,
         )
@@ -2504,13 +2707,20 @@ class LessonRenderer:
         # Unified optical vertical centering inside scroll [66, 504]
         cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
         block_h = actual_h + cite_gap + cite_h
-        raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(236.0, min(max_frame_h, block_h + 94.0))
+        raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(260.0, min(max_frame_h, block_h + 118.0))
         bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
         set_geometry(board, 104.7, bt, 754.4, bh)
-        cy = (bt + bh - 56.0) if show_cite else (bt + bh - 22.0)
-        body_band_top = bt + 22.0
-        body_band_h = max(actual_h, (cy - 12.0) - body_band_top)
-        orig_top = body_band_top + max(6.0, (body_band_h - actual_h) * 0.46)
+        cite_bot_pad = self._ovr('study_wide', 'cite_bottom_pad', None)
+        cy = (bt + bh - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 74.0)) if show_cite else (bt + bh - 22.0)
+        inner_top = bt + 22.0
+        avail_bot = (cy - 14.0) if show_cite else (bt + bh - 22.0)
+        y_off = float(self._ovr('study_wide', 'body_y_offset', 0.0) or 0.0)
+        ideal_top = bt + (bh - actual_h) * 0.5 - (12.0 if show_cite else 0.0) + y_off
+        if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
+            orig_top = ideal_top
+        else:
+            body_band_h = max(actual_h, avail_bot - inner_top)
+            orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
         set_geometry(orig_sh, tx, orig_top, tw, actual_h + 8.0)
 
         cite_sh = None
@@ -2520,9 +2730,9 @@ class LessonRenderer:
             cite_sh.Name = '研读｜出处'
             set_geometry(cite_sh, 104.7 + 44.0, cy, 754.4 - 94.0, 28)
             set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-            align_citation_to_board(cite_sh, 104.7, 754.4, right_pad=50.0)
+            place_frame_citation(cite_sh, 104.7, bt, 754.4, bh, right_pad=50.0, body_sh=orig_sh, bottom_pad_override=cite_bot_pad)
 
-        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜')
+        rects = apply_marks(s, material, orig_sh, spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else []), prefix='研读｜刷条｜', height_ratio=self._brush_ratio('study_wide'))
         apply_red(orig_sh, spec.get('red', []))
         apply_inline_notes(s, orig_sh, spec.get('inline_notes'))
 
@@ -2606,7 +2816,7 @@ class LessonRenderer:
         return s
 
     def build_appreciation(self, deck, material, spec):
-        s = self._page_from(deck, LEVEL_MASTERS['L1'], 29)
+        s = self._page_from(deck, LEVEL_MASTERS['L1'], 30)
         keep_ids(s, {4, 5, 12, 16, 18, 19})
         by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 12).Name = '品读｜背景', '品读｜横幅', '品读｜标题'
         board = by_id(s, 16)
@@ -2631,7 +2841,7 @@ class LessonRenderer:
         if self.fulltext_slide is not None:
             try:
                 ft_txt = words(self.fulltext_slide.Shapes.Item('全文｜原文')).strip()
-                if ft_txt and (spec.get('reuse_fulltext') or (len(full) >= 130 and normalize(full).strip() == normalize(ft_txt).strip())):
+                if ft_txt and not spec.get('require_green_frame') and (spec.get('reuse_fulltext') or normalize(full).strip() == normalize(ft_txt).strip()):
                     fulltext_match = True
             except Exception:
                 pass
@@ -2659,6 +2869,12 @@ class LessonRenderer:
                 title_sh.Delete()
                 body_sh.Delete()
                 for nm in ('全文｜原文', '全文｜篇名', '全文｜出处', '全文｜作者'):
+                    # 带一级标签的品读页：标签占用篇名位置，不再克隆篇名与作者，避免相互压盖
+                    if spec.get('theme_tag') and nm in ('全文｜篇名', '全文｜作者'):
+                        continue
+                    # 带底部板书的无框品读页：底板占用出处区域，不再克隆出处避免压字露尾
+                    if needs_bottom_space and nm == '全文｜出处':
+                        continue
                     try:
                         src_sh = self.fulltext_slide.Shapes.Item(nm)
                     except Exception:
@@ -2680,8 +2896,8 @@ class LessonRenderer:
                 app_title_sz = 22 if needs_bottom_space else 24
                 set_text_box(title_sh, _clean_slide_title(spec.get('title') or self.meta['title']), font=BODY, size=app_title_sz, line=round(app_title_sz * 1.25, 1), align=2)
             if body_max_h > 0:
-                for sz in (24, 22, 21, 20, 19, 18, 17, 16, 15, 14):
-                    set_text_box(body_sh, full, font=BODY, size=sz, line=round(sz * 1.44, 1), align=1, indent=sz * 2, after=4, anchor=3 if hide_title else 1)
+                for sz in ((30, 29, 28, 26, 25, 24) if len(full) <= 55 else (24, 22, 21, 20, 19, 18, 17, 16, 15, 14)):
+                    set_text_box(body_sh, full, font=BODY, size=sz, line_multiple=1.35 if sz >= 19 else 1.28, align=4, indent=sz * 2, after=4, anchor=3 if hide_title else 1)
                     actual_h = ink_height(body_sh)
                     if actual_h <= body_max_h:
                         break
@@ -2697,9 +2913,10 @@ class LessonRenderer:
             max_frame_h = 268.0 if needs_bottom_space else (386.0 if is_long_body else 352.0)
             base_top = 84.0 if needs_bottom_space else (88.0 if is_long_body else 112.0)
             top_res = 34.0 if needs_bottom_space else (68.0 if not hide_title else 44.0)
-            bot_res = 34.0 if needs_bottom_space else (76.0 if show_cite else 44.0)
+            bot_res = 34.0 if needs_bottom_space else (94.0 if show_cite else 44.0)
             n_full = len(full)
             app_cands = (26, 25, 24, 22, 20) if n_full <= 55 else ((24, 23, 22, 20, 18.5, 17) if n_full <= 110 else (21, 20, 19, 18, 17, 16, 15, 14))
+            app_cands = self._shift_sz_cands('appreciation', app_cands)
             set_geometry(board, frame_l, base_top, frame_w, max_frame_h)
             tx, tw, sz, actual_h = smart_left_layout(
                 body_sh, full,
@@ -2708,24 +2925,26 @@ class LessonRenderer:
                 min_side_pad=54.0 if is_long_body else 60.0,
                 max_fill_ratio=0.83 if n_full <= 110 else 0.85,
                 sz_cands=app_cands,
-                line_ratio_fn=lambda x: 1.56 if x >= 24 else 1.46,
+                line_ratio_fn=self._shift_line_fn('appreciation', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
                 width_deltas=(0.0, -8.0, -16.0),
                 padding=pad_mode,
             )
             cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
             title_block = 36.0 if not hide_title else 0.0
             block_h = title_block + actual_h + cite_gap + cite_h
-            raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if needs_bottom_space else max(236.0, min(max_frame_h, block_h + 94.0))
+            raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if needs_bottom_space else max(248.0, min(max_frame_h, block_h + 110.0))
             bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
             frame_rect = (frame_l, bt, frame_w, bh)
             set_geometry(board, frame_l, bt, frame_w, bh)
+            app_cite_pad = self._ovr('appreciation', 'cite_bottom_pad', None)
+            app_y_off = float(self._ovr('appreciation', 'body_y_offset', 0.0) or 0.0)
             white_h = bh - 32.0
-            block_top = bt + 16.0 + max(16.0, (white_h - block_h) * 0.43)
+            block_top = bt + 16.0 + max(14.0, (white_h - block_h) * 0.42 + app_y_off)
             if not hide_title:
                 set_geometry(title_sh, 240.0, block_top, 480.0, 32.0)
             orig_top = block_top + title_block
             set_geometry(body_sh, tx, orig_top, tw, actual_h + 8.0)
-            cite_y = bt + bh - 56.0
+            cite_y = bt + bh - (float(app_cite_pad) + 42.0 if app_cite_pad is not None else 74.0)
 
         cite_sh = None
         if show_cite:
@@ -2733,16 +2952,16 @@ class LessonRenderer:
             cite_sh = body_sh.Duplicate().Item(1)
             cite_sh.Name = '品读｜出处'
             if frame_rect is not None:
-                fl, _, fw, _ = frame_rect
+                fl, ft, fw, fh = frame_rect
                 set_geometry(cite_sh, fl + 44.0, cite_y, fw - 94.0, 28)
                 set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
-                align_citation_to_board(cite_sh, fl, fw, right_pad=50.0)
+                place_frame_citation(cite_sh, fl, ft, fw, fh, right_pad=50.0, body_sh=body_sh, bottom_pad_override=self._ovr('appreciation', 'cite_bottom_pad', None))
             else:
                 set_geometry(cite_sh, 84.0 + 30.0, cite_y, 792.0 - 60.0, 28)
                 set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
                 align_citation_to_board(cite_sh, 84.0, 792.0, right_pad=30.0)
 
-        rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜')
+        rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜', height_ratio=self._brush_ratio('appreciation'))
         apply_red(body_sh, spec.get('red', []))
         apply_inline_notes(s, body_sh, spec.get('inline_notes'))
         if spec.get('translation'):
@@ -2873,17 +3092,19 @@ class LessonRenderer:
         if spec.get('divider_x') is not None:
             div_x = max(215.0, min(310.0, float(spec['divider_x'])))
         elif cols == 3:
-            div_x = 248.0
-        elif cols == 2:
-            div_x = 262.0
+            div_x = 250.0
         else:
-            div_x = 272.0
+            div_x = 270.0  # Matches native SHARED slide 16 proportion
 
-        lower_left = div_x + 20.0
-        lower_w = content_r - lower_left
-        upper_left = div_x + (26.0 if cols == 3 else 30.0)
-        upper_total_w = content_r - upper_left
-        gap = 16.0 if cols == 3 else (24.0 if cols == 2 else 0.0)
+        side_pad = 28.0 if cols == 3 else 44.0
+        base_left = div_x + side_pad
+        base_right = board_r - side_pad
+        avail_w = base_right - base_left
+        lower_left = base_left
+        lower_w = avail_w
+        upper_left = base_left
+        upper_total_w = avail_w
+        gap = 18.0 if cols == 3 else (40.0 if cols == 2 else 0.0)
         col_w = (upper_total_w - gap * (cols - 1)) / cols
 
         def balance_chunks(items, n_cols, cw, sz):
@@ -2919,13 +3140,14 @@ class LessonRenderer:
                         best_split = (key, [items[:i], items[i:j], items[j:]])
             return best_split[1]
 
-        # Pre-measure lower takeaway height across candidate font sizes
-        lower_cands = (21, 20, 19, 18, 17, 16) if (cols >= 2 or (is_list and len(k_lines) >= 8)) else (24, 23, 22, 21, 20, 19, 18)
+        sum_lr_delta = float(self._ovr('summary', 'line_spacing_delta', 0.0) or 0.0)
+        # Pre-measure lower takeaway height across candidate font sizes (flush-left, indent=0 so upper & lower share 1 crisp left spine)
+        lower_cands = self._shift_sz_cands('summary', (24, 23, 22, 21, 20, 19, 18, 17, 16))
         lower_metrics = []
         set_geometry(lower_sh, lower_left, 320.0, lower_w, 200.0)
         for lsz in lower_cands:
-            lline = round(lsz * 1.40, 1)
-            set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=lsz * 2, anchor=1)
+            lline = round(lsz * max(1.20, min(1.65, 1.42 + sum_lr_delta)), 1)
+            set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=0, anchor=1)
             lh = ink_height(lower_sh)
             lower_metrics.append((lsz, lline, lh))
 
@@ -2938,10 +3160,12 @@ class LessonRenderer:
                 col_boxes.append(dup)
 
         # Measure upper knowledge height across candidate font sizes
-        upper_cands = (20, 19, 18.5, 18, 17, 16, 15, 14) if cols == 3 else ((21, 20, 19, 18, 17, 16, 15) if cols == 2 else (22, 21, 20, 19, 18, 17, 16))
+        raw_upper_cands = (20, 19, 18.5, 18, 17, 16, 15, 14) if cols == 3 else (24, 23, 22, 21, 20, 19, 18, 17, 16, 15)
+        upper_cands = self._shift_sz_cands('summary', raw_upper_cands)
         upper_metrics = []
         for usz in upper_cands:
-            uline = round(usz * (1.33 if cols >= 2 else 1.40), 1)
+            base_ur = (1.36 if cols == 3 else (1.42 if cols == 2 else 1.44)) + sum_lr_delta
+            uline = round(usz * max(1.20, min(1.65, base_ur)), 1)
             if is_list and cols >= 2:
                 chunks = balance_chunks(k_lines, len(col_boxes), col_w, usz)
                 max_ch = 0.0
@@ -2959,6 +3183,7 @@ class LessonRenderer:
 
         # Jointly pick the most readable & harmonious (upper_sz, lower_sz, div_y)
         fixed_div_y = float(spec['divider_y']) if spec.get('divider_y') is not None else None
+        preferred_div = board_t + board_h * 0.56  # ~307pt, matches SHARED slide 16's 304.7pt proportion
         best_choice = None
         for u_rank, (usz, uline, uh, chunks) in enumerate(upper_metrics):
             for l_rank, (lsz, lline, lh) in enumerate(lower_metrics):
@@ -2969,21 +3194,23 @@ class LessonRenderer:
                     if uh + 24.0 > u_avail or lh + 24.0 > l_avail:
                         continue
                 else:
-                    min_u_band = uh + 34.0
-                    min_l_band = lh + 32.0
+                    min_u_band = uh + 38.0
+                    min_l_band = lh + 36.0
                     if min_u_band + min_l_band > board_h:
                         continue
-                    # Check whether a clean div_y exists within [205, 382]
-                    lo_y = max(205.0, board_t + min_u_band)
-                    hi_y = min(382.0, board_b - min_l_band)
+                    lo_y = max(220.0, board_t + min_u_band)
+                    hi_y = min(372.0, board_b - min_l_band)
                     if lo_y > hi_y:
                         continue
-                    # Distribute remaining vertical slack evenly so both bands feel airy
                     slack = board_h - (uh + lh)
-                    ideal_u_pad = max(17.0, min(slack - 32.0, slack * 0.52) / 2.0)
-                    div_y = max(lo_y, min(hi_y, board_t + uh + ideal_u_pad * 2.0))
-                # Score: prioritize crisp readable upper_sz & lower_sz + visual harmony between the two
-                harmony_pen = abs((lsz - usz) - 1.0) * 1.5
+                    natural_div = board_t + uh + max(19.0, min(slack - 36.0, slack * 0.52) / 2.0) * 2.0
+                    # Blend gently toward SHARED's balanced 56:44 split when both bands have generous room
+                    if lo_y <= preferred_div <= hi_y:
+                        div_y = max(lo_y, min(hi_y, preferred_div * 0.65 + natural_div * 0.35))
+                    else:
+                        div_y = max(lo_y, min(hi_y, natural_div))
+                # Score: prioritize crisp readable upper_sz & lower_sz + identical/harmonious visual scale
+                harmony_pen = abs(lsz - usz) * 1.8
                 score = u_rank * 4.0 + l_rank * 2.5 + harmony_pen
                 if best_choice is None or score < best_choice[0]:
                     best_choice = (score, usz, uline, uh, chunks, lsz, lline, lh, div_y)
@@ -2992,7 +3219,7 @@ class LessonRenderer:
             # Fallback to smallest measured sizes
             usz, uline, uh, chunks = upper_metrics[-1]
             lsz, lline, lh = lower_metrics[-1]
-            div_y = fixed_div_y if fixed_div_y is not None else max(205.0, min(382.0, board_t + board_h * (uh / max(1.0, uh + lh))))
+            div_y = fixed_div_y if fixed_div_y is not None else max(220.0, min(372.0, board_t + board_h * (uh / max(1.0, uh + lh))))
         else:
             _, usz, uline, uh, chunks, lsz, lline, lh, div_y = best_choice
 
@@ -3000,23 +3227,60 @@ class LessonRenderer:
         set_geometry(v_line, div_x, board_t, 0.0, board_h)
         set_geometry(h_line, board_l, div_y, board_r - board_l, 0.0)
 
-        # Apply final upper layout (top-aligned across columns, vertically centered inside [board_t, div_y])
+        # Measure real ink widths of both upper block and lower takeaway, then compute ONE shared optical left spine
         u_band_h = div_y - board_t
-        u_top = board_t + max(12.0, (u_band_h - uh) * 0.48)
+        l_band_h = board_b - div_y
+        u_top = board_t + max(14.0, (u_band_h - uh) * 0.48)
+        l_top = div_y + max(14.0, (l_band_h - lh) * 0.48)
+
+        # Measure lower takeaway actual width first
+        set_geometry(lower_sh, base_left, l_top, avail_w, max(36.0, lh + 10.0))
+        set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=0, anchor=1)
+        l_ink_l, _, l_ink_r, _ = ink_box(lower_sh)
+        l_ink_w = max(0.0, l_ink_r - l_ink_l)
+
         if is_list and cols >= 2 and chunks:
+            col_ink_ws = []
             for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
-                set_geometry(box, upper_left + c_idx * (col_w + gap), u_top, col_w, max(36.0, uh + 10.0))
+                set_geometry(box, base_left + c_idx * (col_w + gap), u_top, col_w, max(36.0, uh + 10.0))
                 set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+                il, _, ir, _ = ink_box(box)
+                col_ink_ws.append(min(col_w, max(40.0, ir - il)))
+            sum_col_w = sum(col_ink_ws)
+            spare_w = max(0.0, avail_w - sum_col_w)
+            # Keep inter-column gutter crisp & comfortable (never a 130pt empty canyon)
+            tight_gap = max(24.0 if cols == 3 else 40.0, min(42.0 if cols == 3 else 64.0, spare_w / (cols + 0.6)))
+            if sum_col_w + tight_gap * (cols - 1) > avail_w:
+                tight_gap = max(16.0, (avail_w - sum_col_w) / max(1, cols - 1))
+            u_block_w = sum_col_w + tight_gap * (cols - 1)
+            group_w = max(u_block_w, l_ink_w)
+            extra_x = max(0.0, avail_w - group_w)
+            content_left = base_left + min(42.0, extra_x * 0.45)
+            cur_x = content_left
+            for c_idx, (box, ch_lines, cw_ink) in enumerate(zip(col_boxes, chunks, col_ink_ws)):
+                box_w = min(base_right - cur_x, max(cw_ink + 18.0, col_w if c_idx == len(chunks) - 1 else cw_ink + 14.0))
+                set_geometry(box, cur_x, u_top, box_w, max(36.0, uh + 10.0))
+                set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+                cur_x += cw_ink + tight_gap
         else:
             k_text = '\r'.join(k_lines) if is_list else k_lines
-            set_geometry(upper_sh, upper_left, u_top, upper_total_w, max(36.0, uh + 10.0))
+            set_geometry(upper_sh, base_left, u_top, avail_w, max(36.0, uh + 10.0))
+            set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
+            ul, _, ur, _ = ink_box(upper_sh)
+            u_block_w = max(0.0, ur - ul)
+            group_w = max(u_block_w, l_ink_w)
+            extra_x = max(0.0, avail_w - group_w)
+            content_left = base_left + min(42.0, extra_x * 0.45)
+            set_geometry(upper_sh, content_left, u_top, base_right - content_left, max(36.0, uh + 10.0))
             set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
 
-        # Apply final lower layout (vertically centered inside [div_y, board_b])
-        l_band_h = board_b - div_y
-        l_top = div_y + max(12.0, (l_band_h - lh) * 0.48)
-        set_geometry(lower_sh, lower_left, l_top, lower_w, max(36.0, lh + 10.0))
-        set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=lsz * 2, anchor=1)
+        # Apply final lower layout at the EXACT same content_left spine (flush alignment with upper block)
+        lower_avail_w = max(180.0, base_right - content_left)
+        set_geometry(lower_sh, content_left, l_top, lower_avail_w, max(36.0, lh + 10.0))
+        set_text_box(lower_sh, takeaway, font=BODY, size=lsz, line=lline, align=1, indent=0, anchor=1)
+        lh_final = ink_height(lower_sh)
+        l_top_final = div_y + max(14.0, (l_band_h - lh_final) * 0.48)
+        set_geometry(lower_sh, content_left, l_top_final, lower_avail_w, max(36.0, lh_final + 10.0))
 
         # Dynamically size & center the two orange section labels in the left column
         left_w = div_x - board_l
@@ -3053,11 +3317,15 @@ def progress(message):
     print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
 
 
-def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False):
+def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False, sample_pages=False, layout_overrides_path=None):
     t_start = time.perf_counter()
     progress('读取规划与检查原稿')
     plan = json.loads(Path(plan_path).read_text(encoding='utf-8-sig'))
-    if not skip_gate:
+    layout_overrides = {}
+    if layout_overrides_path:
+        raw_ovr = json.loads(Path(layout_overrides_path).read_text(encoding='utf-8-sig'))
+        layout_overrides = validate_layout_overrides(raw_ovr)
+    if not skip_gate and not sample_pages:
         from harness_gate import check_plan
         gate_errors, gate_warnings = check_plan(plan, recording_path, transcript_path)
         for w in gate_warnings:
@@ -3066,6 +3334,11 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
             for e in gate_errors:
                 print(f'[Harness拦截] {e}')
             raise SystemExit(1)
+    if sample_pages:
+        sampled = select_sample_slides(plan['slides'])
+        plan = {**plan, 'slides': [spec for _, spec in sampled]}
+        labels = ', '.join(f'P{idx:02d}({spec.get("type")})' for idx, spec in sampled)
+        progress(f'样页抽检模式：仅渲染 {len(sampled)} 页代表版式 [{labels}]')
     level = plan['level']
     meta = {
         'title': plan['title'],
@@ -3080,7 +3353,7 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
     progress(f'Stage 1/3 启动 PowerPoint，{level} 共 {len(plan["slides"])} 页')
     slide_injections = collect_slide_injections(plan, level)
     with quiet_powerpoint() as app, tempfile.TemporaryDirectory(prefix='render-lesson-', dir=out_path.parent) as work:
-        renderer = LessonRenderer(app, level, meta, can_park=True)
+        renderer = LessonRenderer(app, level, meta, can_park=True, layout_overrides=layout_overrides)
         scratch = Path(work) / (uuid4().hex + '.pptx')
         shutil.copyfile(LEVEL_MASTERS[level], scratch)
 
@@ -3140,8 +3413,19 @@ def main():
     p.add_argument('--recording', type=Path, help='录音稿路径（启用逐句覆盖门禁）')
     p.add_argument('--transcript', type=Path, help='带标记逐字稿路径（启用【】标记去向门禁）')
     p.add_argument('--skip-gate', action='store_true', help='跳过 Harness 渲染前门禁')
+    p.add_argument('--sample-pages', action='store_true', help='仅渲染每个版式族的 1 张代表页，用于快速视觉微调')
+    p.add_argument('--layout-overrides', type=Path, help='可选版式微调 JSON（同版式族全局生效，不改文字与切页）')
     args = p.parse_args()
-    render_plan(args.plan, args.output, args.state_map, args.recording, args.transcript, args.skip_gate)
+    render_plan(
+        args.plan,
+        args.output,
+        args.state_map,
+        args.recording,
+        args.transcript,
+        args.skip_gate,
+        sample_pages=args.sample_pages,
+        layout_overrides_path=args.layout_overrides,
+    )
 
 
 if __name__ == '__main__':

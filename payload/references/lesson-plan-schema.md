@@ -1,76 +1,196 @@
-# 整课规划协议（`lesson_plan.json`）与通用渲染引擎
+# 整课规划与语义输入协议
 
-AI 读完原稿防漏清单与 1 篇同级范例参考卡后，**直接输出一份 `lesson_plan.json`**，交给唯一通用渲染引擎一次性生成全课可编辑 PPTX（**严禁 AI 手写坐标或缩小花字字号**，所有几何比例、字号与避让由引擎按母版与模板库自动保证）：
+## 一、完整 `actions.json` 可直接复制模板
 
-```powershell
-python scripts/render_lesson.py 工作目录/lesson_plan.json 成品.pptx --recording 录音稿.md --transcript 逐字稿.pdf
-```
+AI 仅输出闭集语义动作 `actions.json`（不得手写字号、坐标、行距、对齐或原生形状参数）；切页、状态机与母版路由由 `lesson_compiler.py` 确定性生成。
 
-## 一、顶层结构
+顶层字段：`level`（`L1`/`L2`/`L3`）、`title`（**不加书名号**）、可选 `author`（如 `"唐·刘禹锡"`）、`book_citation`（首次全文页右下出处，如 `"——选自民国时期的小学国文课本"`）、`lesson_citation`（语段研读绿框右下出处，默认 `"——选自《篇名》"`）、`third_section_title`（第三环节标题，取自逐字稿）。
 
 ```json
 {
-  "level": "L3",
-  "title": "鸿门宴",
-  "author": "西汉·司马迁",
-  "book_citation": "——选自《史记·项羽本纪》",
-  "lesson_citation": "——选自《鸿门宴》",
-  "slides": [ ... ]
+  "level": "L1",
+  "title": "篇名（不加书名号）",
+  "author": "",
+  "book_citation": "——选自《书名》",
+  "lesson_citation": "——选自《篇名》",
+  "third_section_title": "特点品读",
+  "actions": [
+    {
+      "id": "cover",
+      "type": "opening",
+      "notes": "（逐字稿开场白原话）"
+    },
+    {
+      "id": "fulltext",
+      "type": "fulltext",
+      "title": "篇名（不加书名号）",
+      "text": "完整古文正文（多段时用 paragraphs 数组代替 text）",
+      "notes": "（逐字稿全文引入原话）"
+    },
+    {
+      "id": "sec-read",
+      "type": "section",
+      "title": "古文通读",
+      "notes": "（逐字稿通读环节过渡原话）"
+    },
+    {
+      "id": "read-chain",
+      "type": "reading_chain",
+      "nodes": ["花色", "茎叶形态", "水下藕"],
+      "intro_note": "这则短文仅用三十余字，",
+      "node_highlights": {
+        "花色": "池中种荷，夏日开花，或红或白。",
+        "茎叶形态": "荷梗直立。荷叶形圆。",
+        "水下藕": "茎横泥中，其名曰藕。藕有节，中有孔，断之有丝。"
+      },
+      "node_notes": {
+        "花色": "就写出了荷花的花色、",
+        "茎叶形态": "茎叶形态",
+        "水下藕": "以及水下藕的特征，"
+      },
+      "outro_note": "以极其简练的文字勾勒出荷花的完整形象。"
+    },
+    {
+      "id": "q1",
+      "type": "prompt",
+      "section": "古文通读",
+      "question": "（逐字稿思考题原话）",
+      "notes": "（本页口播原话）"
+    },
+    {
+      "id": "sec-study",
+      "type": "section",
+      "title": "语段研读",
+      "notes": "（逐字稿研读过渡原话）"
+    },
+    {
+      "id": "p1-open",
+      "type": "narration",
+      "section": "语段研读",
+      "text": "第一语段原文（宽板亮底、串讲、翻译或无词义板时使用）",
+      "highlight": "需要高亮的分句（可选，单页不可达到全文 85%）",
+      "notes": "（本页口播原话）"
+    },
+    {
+      "id": "p1-word1",
+      "type": "study",
+      "section": "语段研读",
+      "text": "第一语段原文",
+      "highlight": "正在讲的分句",
+      "red": [{"text": "或", "occurrence": 1}, {"text": "或", "occurrence": 2}],
+      "red_refs": ["或"],
+      "definitions": [
+        {"id": "或", "word": "或", "meaning": "有的", "pinyin": ""}
+      ],
+      "notes": "（本页讲词原话；同一语段已讲字保留在 red，不同分句词义在 definitions 中逐词替换，同分句词义可叠加）"
+    },
+    {
+      "id": "p1-word2",
+      "type": "study",
+      "section": "语段研读",
+      "text": "第一语段原文",
+      "highlight": "下一分句",
+      "red": [{"text": "或", "occurrence": 1}, {"text": "或", "occurrence": 2}, "梗"],
+      "red_refs": ["梗"],
+      "definitions": [
+        {"id": "梗", "word": "梗", "meaning": "叶柄", "pinyin": "gěng"}
+      ],
+      "notes": "（本页讲词原话；仅【词义板】清单内的词头可入右栏，未入清单的口头解释走 narration + red）"
+    },
+    {
+      "id": "p2-idiom",
+      "type": "narration",
+      "section": "语段研读",
+      "text": "第二语段原文",
+      "highlight": "对应原句",
+      "focus_note": "藕断丝连",
+      "notes": "（本页口播原话；原稿明确高亮课外成语/短语时可用 focus_note 或 emphasis）"
+    },
+    {
+      "id": "sec-app",
+      "type": "section",
+      "title": "特点品读",
+      "notes": "（逐字稿第三环节过渡原话）"
+    },
+    {
+      "id": "app-ev1",
+      "type": "appreciation",
+      "section": "特点品读",
+      "text": "完整古文正文（与 fulltext 相同且未设 require_green_frame 时自动复用干净无框卷轴）",
+      "marks": ["或红或白"],
+      "notes": "（本页找证据口播原话）"
+    },
+    {
+      "id": "app-close",
+      "type": "appreciation",
+      "section": "特点品读",
+      "text": "完整古文正文",
+      "focus_note": "花红白 · 梗直 · 叶圆 · 有节 · 有孔 · 有丝",
+      "notes": "（收束板页原文保持干净、不加 marks，单行底板自动水平居中）"
+    },
+    {
+      "id": "sec-sum",
+      "type": "section",
+      "title": "总结与收获",
+      "notes": "（逐字稿总结过渡原话）"
+    },
+    {
+      "id": "sum-1",
+      "type": "summary",
+      "section": "总结与收获",
+      "knowledge": [
+        "或：有的。",
+        "梗(gěng)：叶柄。"
+      ],
+      "takeaway": "（取自逐字稿总结原话的一句话收获）",
+      "notes": "（逐字稿总结与结课原话）"
+    }
+  ]
 }
 ```
 
-## 二、11 种标准页型速查
+## 二、动作字段速查与硬规则
 
-每条 slide 均支持 `notes`（本页演讲者备注，与录音稿逐字一致、无 `【】` 残留）和可选 `section`（左上角环节标题）。
+- **支持动作类型**：`opening`、`fulltext`、`reading_chain`、`reading`、`section`、`study`、`narration`、`prompt`、`appreciation`、`board`、`emphasis`、`summary`。
+- **`reading_chain` 切分规则**：
+  - 节点列表取自 `nodes`（省略时解析原稿 `【清板书：A→B→C】`），为每个节点生成 1 张 `reading` 页（`label` 为节点名，`focus` 为 `node_highlights[node]`）。
+  - `intro_note`（可选）先生成 1 张无刷条、无标红、无花字的干净引出页；`outro_note`（可选）在末尾生成 1 张干净收束页。
+  - `node_notes` 必填，必须将**总述口播原话按讲到哪一部分逐段切分**，严禁把整段口播全堆在 `intro_note` 而把古文原句机械回填进 `node_notes`。
+- **高亮与词义板门禁**：
+  - 除 `cover`、`section` 外，每张内容页必须有非空 `notes`（逐字取自录音稿/逐字稿）。
+  - `reading`、`appreciation`、`study_wide` 单页刷条覆盖原文 ≥85% 时，仅原稿明确给出对应全句 `【高亮「完整原句」】` 才放行。
+  - 原稿给出 `【词义板：...】` 时，只有清单内词头可进入 `study.definitions`；稿中仅口头解释但未入词义板的字词用 `narration` + `red` + `highlight`。同一语段不同原文分句的词义在 `definitions` 中逐词替换，同分句词义可叠加。
+  - 带底部板书（`focus_note` / `board`）的 `appreciation` 收束页原文保持干净（不加 `marks`，除非原稿明确标注对应高亮句）。
 
-| `type` | 用途 | 核心字段 |
-|---|---|---|
-| `cover` | 固定封面（“古文精读”） | `notes` |
-| `section` | 环节过渡页 | `title`（如 `"古文通读"` / `"语段研读"` / `"人物品读"` / `"总结与收获"`）、`notes` |
-| `fulltext` | 首次全文（无标注） | `paragraphs`（原文段落数组）、可选 `title`/`author`/`citation`、可选 `title_note`（`item06`）、`notes` |
-| `reading` | 古文通读（复用首次全文版式，长文支持 `paragraphs`+`page_key` 连续多屏且自动保留作者） | `focus` 或 `marks`（**引擎按级别自动锁定标注方式并精准起止**：L1/L2 强制高亮条精准刷句头尾，L3 强制虚线框精准框句头尾、跨半行自动“大框＋小框”拼合）、可选 `color`、可选 `label`（仅逐字稿 `【】` 指定时出母版黄色结构花字）、可选 `callout`/`theme_tag`/`sequence_cards`/`board`、`notes` |
-| `study_split` | 语段研读·左右分栏 | `original`、`highlight` 或 `marks`、`red`（标红词数组）、`definitions`（字符串或 `{"text": "...", "category": "词类活用"}` 自动同行居中胶囊；需注音时直接写 `"衣(yì)：穿。"` 或附 `pinyin`，引擎自动行内半角括号排版并用 `澳声通拼音文楷Medium` + `e/ē/é/ě/è` 切 `澳声通拼音鼎楷-简`）、可选 `syntax`（`item08`）、可选 `translation`（`item11`）、可选 `callout`、`notes` |
-| `study_wide` | 语段研读·居中宽板 | `original`、`marks` 或 `highlight`、`red`、可选 `inline_notes`、可选 `translation`（`item11`）、可选 `theme_tag`（`item12..25`）、可选 `board`、可选 `callout`、`notes` |
-| `prompt` | 思考/交互页 | `section`、`prompt_kind`（默认 `"think"`/`"interactive"` 统一调圆角浅绿横条 `item03`；仅 `"reading_task"` 调 `item04` 朗读任务板）、`question`、可选 `prompt_title`、可选 `answer`（`item02` 揭晓板）、`notes` |
-| `appreciation` | 第三环节·全文品读 | `section`、`paragraphs`、可选 `hide_title`、`marks`（遇到 `……` 自动切分跳过不涂省略号）、可选 `inline_notes`、可选 `theme_tag`、可选 `board`（支持全部板类组件；有底部板书时引擎自动整组垂直居中，无底板页自然居中偏上不留空底）、可选 `callout`、`notes` |
-| `table` | **原生可编辑表格页**（仅当逐字稿正文明确写有 `【逐行出表格】`/`【复现表格】`/`【表格】` 或正文讲解处嵌有多行多列教学对比表时使用；古文通读的故事脉络/结构层次严禁用 `table`，一律改用 `reading.label` 黄色结构花字） | `section`、`headers`（可选表头数组）、`rows`（二维单元格数组）、可选 `highlight_row`/`highlight_rows`（1 起算高亮行）、可选 `theme_tag`、可选底部 `board`、可选 `callout`、`notes` |
-| `board` | **独立原生组件页**（单独居中展示典故寓意板、成语板、序列卡、多人物板等） | `section`、`board`（支持单个组件或组件数组堆叠）或 `sequence_cards`（`item26`）、可选 `theme_tag`、可选 `callout`、`notes` |
-| `summary` | 唯一一页总结正文 | `knowledge`（词条数组）、`takeaway`（一句话品读收获）、可选 `upper_label`/`lower_label`、可选 `columns`/`divider_x`/`divider_y`/`label_size`（默认全自动动态平衡）、`notes` |
+## 三、标准命令（含样页微调）
 
----
+```powershell
+# 1. 编译 actions.json -> render_plan.json + state_trace.json
+python scripts/lesson_compiler.py "逐字稿.md" "actions.json" --plan "render_plan.json" --trace "state_trace.json"
 
-## 三、模板库全部 37 个原生组件（`item01`–`item37`）完整接线表
+# 2. 渲染前门禁（有录音稿务必加 --recording）
+python scripts/harness_gate.py "render_plan.json" --transcript "逐字稿.md" --recording "录音稿.md"
 
-所有组件均从 [小古文模板素材.pptx](../assets/小古文模板库/小古文模板素材.pptx)（2026-12-04 版，附程序索引 [组件索引.json](../assets/小古文模板库/组件索引.json)）原样克隆，支持直接传编号（如 `"item36"`）或语义别名：
+# 3a.（推荐）先渲染 4-6 张代表版式样页并导图，看一眼视觉呼吸感
+python scripts/render_lesson.py "render_plan.json" "sample.pptx" --sample-pages
+powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "sample.pptx" "sample_png"
 
-### 1. 板子（13 项：`item01`–`item11`、`item36`–`item37`，通过 `board: {"kind": ...}` 或专用字段调用）
-| 编号 | 语义别名 (`kind`) | 组件样式与字段 |
-|---|---|---|
-| `item01` | `character` | **人物板**：`{"kind": "character", "name": "樊哙", "text": "勇敢闯帐，有勇有谋"}` |
-| `item02` | `blue_dashed` / `definitions` | **道理板·蓝色虚线**：`{"kind": "blue_dashed", "text": "..."}` 或 `{"kind": "definitions", "items": [...]}` |
-| `item03` | `question_bar` / `interactive` | **提问横条**：`{"kind": "item03", "text": "你觉得……？"}`（或 `prompt` 页 `prompt_kind: "interactive"`） |
-| `item04` | `reading_task` / `think` | **朗读任务板 / 思考板**：`{"kind": "item04", "title": "读一读：", "text": "..."}` |
-| `item05` | `moral` / `moral_green` | **道理板·浅绿**：`{"kind": "moral", "label": "道理：", "text": "..."}` |
-| `item06` | `title_note` | **题目备注标签**：页级字段 `"title_note": "指彼此信任的深厚友谊。"` 或 `board` 调用 |
-| `item07` | `idiom` | **成语解释板·橙色虚线**：`{"kind": "idiom", "title": "滥竽充数", "text": "比喻没有真才实学而混在行家里充数。"}` |
-| `item08` | `syntax` | **句式讲解板**：`study_split` 的 `syntax: {"label": "省略主语", "body": "..."}` 或 `board` 居中调用 |
-| `item09` | `allusion` | **典故寓意板**：`{"kind": "allusion", "title": "亡羊补牢", "allusion": "羊丢了再修补羊圈。", "meaning": "比喻出差错后及时补救还来得及。"}` |
-| `item10` | `pin_moral` | **道理板·图钉**：`{"kind": "pin_moral", "label": "道理：", "text": "..."}`（保持原生纸片与图钉比例，文字严格限在纸片内框） |
-| `item11` | `sentence_gloss` / `translation` | **句子释义标签**：页级字段 `"translation": "整句译文"` 或 `board` 调用 |
-| `item36` | `focus_note` / `point_board` | **非翻译解释板／点题板**：`{"kind": "item36", "text": "..."}` 或页级字段 `"focus_note": "..."`（保留左上图标原宽高） |
-| `item37` | `reading_frame` | **全文通读·虚线框**：通读 `mode: "frame"` 默认底座（或 `{"kind": "item37", "box": [x,y,w,h]}` 单独调用） |
+# 3b. 若需微调留白/字号/衬条高度，写 layout_overrides.json（同版式族生效，不改文字和切页），再渲染整课
+python scripts/render_lesson.py "render_plan.json" "成品.pptx" --transcript "逐字稿.md" --recording "录音稿.md" --layout-overrides "layout_overrides.json"
+powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "成品.pptx" "slides_png"
+```
 
-### 2. 层级标签与序列卡（15 项：`item12`–`item26`）
-- **一级标签（`item12`–`item19`）**：通过 `theme_tag: {"text": "...", "style": "..."}`（支持传数组并排多个标签）：
-  - 线框：`item12`/`l1_orange_outline`、`item14`/`l1_green_outline`、`item16`/`l1_blue_outline`、`item18`/`l1_red_outline`
-  - 实心：`item13`/`l1_orange`、`item15`/`l1_green`、`item17`/`l1_blue`、`item19`/`l1_red`
-- **二级标签（`item20`–`item22`）**：`item20`/`l2_orange`、`item21`/`l2_green`、`item22`/`l2_blue`
-- **三级平行四边形下划线标签（`item23`–`item25`）**：`item23`/`l3_orange`、`item24`/`l3_green`、`item25`/`l3_blue`
-- **空间/线索顺序整套卡（`item26`）**：通过页级 `sequence_cards: [{"title": "空间顺序", "items": ["屋前瓜架", "门前鲜花", "屋后绿竹"]}]`（支持 1～4 列并排梳理阵营、方位或事件脉络）或 `board: {"kind": "item26", ...}`。
+可选 `layout_overrides.json` 白名单结构（全部字段均可省略，仅按视觉需要写需微调的版式族）：
 
-### 3. 花字（5 项：`item27`–`item31`，通过 `callout` / `callouts` 调用）
-- `item27` / `blue`（蓝色立体）、`item28` / `orange`（橙色立体）、`item29` / `yellow`（黄色立体）、`item30` / `orange_grad`（橙色渐变）、`item31` / `green_grad` 或 `green_q`（绿色渐变）。
-- 用法：`{"text": "舞剑暗藏杀机", "style": "orange_grad", "anchor": "项庄拔剑起舞"}` —— **不要传 `size`**，引擎自动保持原生大字号并避让正文行。
+```json
+{
+  "global": { "brush_height_ratio": 0.95 },
+  "study_split": { "font_size_delta": 0, "line_spacing_delta": 0.0, "body_y_offset": 0, "cite_bottom_pad": 34 },
+  "study_wide": { "font_size_delta": 0, "line_spacing_delta": 0.0, "body_y_offset": 0, "cite_bottom_pad": 34 },
+  "appreciation": { "font_size_delta": 0, "line_spacing_delta": 0.0, "body_y_offset": 0, "cite_bottom_pad": 34 },
+  "fulltext": { "font_size_delta": 0, "line_spacing_delta": 0.0, "body_y_offset": 0 }
+}
+```
 
-### 4. 高亮条（4 项：`item32`–`item35`，通过 `marks` 的 `color` 调用）
-- `item32` / `blue`、`item33` / `green`、`item34` / `orange`、`item35` / `red`（自动置于文字下层，跨行自动切条，遇到 `……` 自动跳过不涂色）。
+> 注意：`render_powerpoint.ps1` 接收**位置参数** `"<pptx路径>" "<输出目录>"`（不是 `-PptxPath`）；仅交付逐页 PNG，默认不生成 PDF。
+> 具体切页与状态生命周期以 `../policy/policy.json` 及 [切页与状态切换原则](切页与状态切换原则.md) 为准。
