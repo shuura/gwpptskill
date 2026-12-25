@@ -53,7 +53,7 @@ def calibrate(measure_only=False):
         try:
             material = app.Presentations.Open(str(MATERIAL), -1, 0, 0)
             deck.PageSetup.SlideWidth, deck.PageSetup.SlideHeight = 720, 270
-            for size in (22, 24, 28, 30, 32):
+            for size in (16, 18, 20, 22, 24, 28, 30, 32, 36, 40):
                 for ratio in (1.3, 1.4, 1.5):
                     render.clear_render_caches()
                     slide = deck.Slides.Add(deck.Slides.Count + 1, 12)
@@ -105,17 +105,85 @@ def calibrate(measure_only=False):
     return results
 
 
+def calibrate_seams(preview_dir=None):
+    """Verify real paint continuity, including the translucent middle band."""
+    text = '高不倍寻，广不累丈，'
+    pairs = (('same', 'orange', 'orange'), ('alias', 'orange', 'item34'),
+             ('mixed', 'orange', 'blue'), ('palette', 'green', 'red'))
+    results = []
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix='brush-seams-', dir=root) as folder, quiet_powerpoint() as app:
+        deck = app.Presentations.Add(0)
+        material = app.Presentations.Open(str(MATERIAL), -1, 0, 0)
+        try:
+            deck.PageSetup.SlideWidth, deck.PageSetup.SlideHeight = 720, 270
+            for size in (16, 26, 40):
+                for spacing in (-1.0, 0.0, 2.0):
+                    for name, left_color, right_color in pairs:
+                        for include_comma in (False, True):
+                            render.clear_render_caches()
+                            slide = deck.Slides.Add(1, 12)
+                            slide.FollowMasterBackground = 0
+                            slide.Background.Fill.Solid()
+                            slide.Background.Fill.ForeColor.RGB = 0xFFFFFF
+                            body = slide.Shapes.AddTextbox(1, 80, 70, 560, 120)
+                            render.set_text_box(body, text, size=size, line_multiple=1.4, color=0)
+                            body.TextFrame2.TextRange.Font.Spacing = spacing
+                            marks = [{'text': '高不倍寻，' if include_comma else '高不倍寻', 'color': left_color},
+                                     {'text': '广不累丈，', 'color': right_color}]
+                            rects = render.apply_marks(slide, material, body, marks)
+                            expected_count = 1 if name in ('same', 'alias') else 2
+                            if len(rects) != expected_count:
+                                raise AssertionError((name, '刷条未按颜色合并', rects))
+                            body.Visible = 0
+                            export = Path(folder) / 'seam.png'
+                            slide.Export(str(export), 'PNG', 2160, 810)
+                            pixels = np.asarray(Image.open(export).convert('RGB')).astype(float)
+                            left = int(np.ceil((rects[0][0] + 42333 / 12700 + 1) * 3))
+                            right = int(np.floor((rects[-1][0] + rects[-1][2] - 42333 / 12700 - 1) * 3))
+                            white_gaps = 0
+                            for fraction, alpha in ((0.1, 0.25), (0.5, 0.4375), (0.9, 0.25)):
+                                y = round((rects[0][1] + rects[0][3] * fraction) * 3)
+                                strip = pixels[y, left:right]
+                                white_gaps += int((strip.min(axis=1) > 250).sum())
+                            if white_gaps:
+                                raise AssertionError((size, spacing, name, include_comma,
+                                                      '刷条内部出现断口或浅色竖缝', white_gaps))
+                            results.append({'font_size': size, 'character_spacing_pt': spacing,
+                                            'case': name, 'include_comma': include_comma,
+                                            'white_gap_px': white_gaps})
+                            if preview_dir and size == 26 and spacing == 0 and not include_comma:
+                                preview = Path(preview_dir)
+                                preview.mkdir(parents=True, exist_ok=True)
+                                Image.open(export).crop((210, 195, 1110, 360)).save(preview / f'{name}-paint.png')
+                                body.Visible = -1
+                                slide.Export(str(export), 'PNG', 2160, 810)
+                                Image.open(export).crop((210, 195, 1110, 360)).save(preview / f'{name}-text.png')
+                            slide.Delete()
+                            if len(results) % 12 == 0:
+                                print(f'接缝实图校准 {len(results)}/72', flush=True)
+        finally:
+            deck.Saved = -1
+            deck.Close()
+            material.Close()
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--measure-only', action='store_true')
+    parser.add_argument('--seams', action='store_true', help='检查同色、异色及标点接缝的真实像素连续性')
     parser.add_argument('--report', type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     report_path = args.report.resolve()
     if not report_path.is_relative_to(root):
         parser.error('--report 必须位于项目目录内')
-    results = calibrate(args.measure_only)
+    results = calibrate_seams() if args.seams else calibrate(args.measure_only)
     report_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
+    if args.seams:
+        print(f'刷条接缝 {len(results)} 组全部通过')
+        return
     for sample in results:
         print(sample['font_size'], sample['line_multiple'], sample['ink_center_offset_pt'],
               sample.get('center_errors_px'), sample.get('height_ratios'))

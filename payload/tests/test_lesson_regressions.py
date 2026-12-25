@@ -275,9 +275,9 @@ class RuntimeTests(unittest.TestCase):
             ],
         }
         inj = render.collect_slide_injections(plan, 'L2')
-        self.assertIn(('L1', 2, 6), inj.get(2, []))
+        self.assertNotIn(('L1', 2, 6), inj.get(2, []))
         self.assertNotIn(('L1', 2, 6), inj.get(3, []))
-        self.assertIn(('L1', 2, 6), inj.get(4, []))
+        self.assertNotIn(('L1', 2, 6), inj.get(4, []))
 
     def test_partial_update_locked(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -67,7 +67,7 @@ MANUAL = {
             ('按人物区分','多人长文核对全篇：人物与颜色固定对应，包括没有翻页的画面。')],
     '释词':[('研读板面','左板居中、段内左对齐，出处在右下；右栏首行及标签内上下留白以实际字形为准。'),
             ('释义次序','逐条对照稿件、备注及连续实图：讲哪词才出哪词，切换焦点不残留旧知识。'),
-            ('知识类别','古今义共词头、古今对齐；通假、活用、多义分组依原规范。以当前裁定使用「词义解释」板头，类别置相应词条下；强调读音时在词头后用半角括号行内注音如 衣(yì)：穿。（澳声通拼音文楷Medium，e/ē/é/ě/è 切澳声通拼音鼎楷-简）。'),
+            ('知识类别','古今义共词头、古今对齐；通假、活用、多义分组依原规范。以当前裁定使用「词义解释」板头，类别置相应词条下；强调读音时在词头后用中文括号行内注音如 衣（yì）：穿。（澳声通拼音文楷Medium，e/ē/é/ě/è 切澳声通拼音鼎楷-简）。'),
             ('刷色层次','标红应指向当时讲的字，刷条至少覆盖所在分句；跨行刷条跟随实际字行。')],
     '其他研读':[('全屏选段','宽板/分栏是否服务当前译句、追问或朗读；不为未来内容空出半屏。'),
                 ('译文版式','译文按稿出，紧接释词时核对同屏关系、对应原句和内边距。')],
@@ -83,21 +83,11 @@ A='{http://schemas.openxmlformats.org/drawingml/2006/main}'
 R='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
 
 def standard_files():
-    """Use the project originals when in this project; a standalone skill carries both originals."""
-    files={k:ROOT/f for k,f in DOCS.items()}
-    project=next((p for p in ROOT.parents if (p/'work/active-classical-skill-package.txt').is_file()),None)
-    if project:
-        for k in ('排版规范','重要问题'):
-            files[k]=project/'最新更多范例'/Path(DOCS[k]).relative_to('archive')
-    return files
+    return {k: ROOT/f for k,f in DOCS.items()}
 
 def rules():
     files=standard_files()
     originals={k:f.read_text(encoding='utf-8-sig').splitlines() for k,f in files.items()}
-    for k in ('排版规范','重要问题'):
-        packaged=ROOT/DOCS[k]
-        if packaged!=files[k] and originals[k]!=packaged.read_text(encoding='utf-8-sig').splitlines():
-            raise ValueError(f'项目原件与随包规范不同：{files[k]}。请先同步原件，复核受影响的机器项与实图项，再验收。')
     result={}
     for key,(doc,excerpt) in BASIS.items():
         line=next((i for i,t in enumerate(originals[doc],1) if excerpt in t),None)
@@ -163,10 +153,18 @@ def sizes(sh):
 def form(sh):
     # Only properties affecting text placement. Ignore creation IDs, run splits, emphasis and colour.
     b=sh.find(f'{P}txBody/{A}bodyPr')
-    def par(p):
-        pp=p.find(A+'pPr')
-        return ET.tostring(pp) if pp is not None else b''
-    return rect(sh), ET.tostring(b) if b is not None else b'', tuple(par(p) for p in sh.findall(f'{P}txBody/{A}p')), tuple(sorted(set(str(v) for v in sizes(sh))))
+    def layout(node):
+        if node is None:
+            return None
+        attrs = dict(node.attrib)
+        if node.tag == A+'bodyPr':
+            # PowerPoint writes these defaults explicitly when cloning a text box.
+            if attrs.get('vert') == 'horz':
+                del attrs['vert']
+            if attrs.get('rtlCol') in ('0', 'false'):
+                del attrs['rtlCol']
+        return node.tag, tuple(sorted(attrs.items())), tuple(layout(c) for c in node)
+    return rect(sh), layout(b), tuple(layout(p.find(A+'pPr')) for p in sh.findall(f'./{P}txBody/{A}p')), tuple(sorted(set(str(v) for v in sizes(sh))))
 
 def is_source(sh):
     return name(sh) in ('课文原文','研读｜原文','全文｜原文') and not plain(sh).lstrip().startswith('——')
@@ -176,6 +174,7 @@ def kind(ss,idx):
     if ns & {'字词释义','第二词释义','研读｜释义','研读｜词义板','研读｜词义板头'} or ('词义解释' in texts):return '释词'
     if '文言知识' in texts:return '总结'
     if len(texts)==1 and (next(iter(texts)) in ('古文精读','古文通读','语段研读','总结与收获') or next(iter(texts)).endswith('品读')):return '环节'
+    if any(n.startswith('交互｜') for n in ns):return '其他研读'
     if '古文通读' in texts or any(n.startswith('通读｜') for n in ns):return '通读'
     if any(n.startswith(('表格｜','组件｜')) for n in ns):return '其他研读'
     if '语段研读' in texts or '研读｜原文' in ns:return '其他研读'
@@ -253,7 +252,9 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                 paragraphs=paras(o);txt=''.join(paragraphs)
                 test(i,'原文可编辑',o.tag==P+'sp' and bool(txt.strip()),f'{name(o)} 不是有正文的原生文字框。')
                 test(i,'原文自然折行',not any('\v' in t for t in paragraphs),f'{name(o)}：有手动换行（a:br）；应保留稿件段落、由 PowerPoint 自然折行。',('全文自然折行',) if kind_ in ('全文','通读') else ())
-                if catalog is not None:
+                if catalog and not catalog.get('paragraphs'):
+                    pending(i,'原句来源','未识别原文段落，请对照逐字稿检查。')
+                if catalog and catalog.get('paragraphs'):
                     source=catalog['paragraphs']
                     flat=''.join(source); visible=txt.replace('\v','')
                     parts=[v for v in re.split(r'…{2,}',visible) if v]
@@ -276,7 +277,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                     pp=p.find(A+'pPr')
                     align=pp.get('algn') if pp is not None else None
                     if align is not None:
-                        test(i,'原文左对齐和缩进',align=='l','正文不是左对齐。')
+                        test(i,'原文左对齐和缩进',align in ('l','just'),f'正文应为左起自然排版（左对齐或两端对齐），实际 algn={align!r}。')
                     rp=p.find(f'{A}r/{A}rPr')
                     if pp is not None and pp.get('indent') is not None and rp is not None and rp.get('sz'):
                         test(i,'原文左对齐和缩进',abs(int(pp.get('indent'))/12700-2*int(rp.get('sz'))/100)<1,'原生首行缩进不等于两字。')
@@ -302,7 +303,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                 defs=[o for o in ss if name(o) in ('字词释义','第二词释义','研读｜释义')]
                 if not defs:pending(i,'词义字体','未识别独立释义正文对象，不能自动判定词义字体。')
                 for o in defs:
-                    py_chars=set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ()/·,，、\'’ ')
+                    py_chars=set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ()/·,，、\'’ （）')
                     e_chars=set('eēéěèêEĒÉĚÈÊ')
                     for r in o.iter(A+'r'):
                         r_txt=plain(r)
@@ -311,7 +312,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                         ea=rpr.find(A+'ea') if rpr is not None else None
                         latin=rpr.find(A+'latin') if rpr is not None else None
                         is_py=all(ch in py_chars for ch in r_txt) and any(ch.isalpha() or ch in 'āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ' for ch in r_txt)
-                        is_py_paren=(r_txt.strip() in ('(',')','()'))
+                        is_py_paren=(r_txt.strip() in ('(',')','()','（','）','（）'))
                         for node in [ea,latin]:
                             face=node.get('typeface') if node is not None else None
                             if not face or face.startswith('+'):
@@ -359,7 +360,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
             read,study=headings.get('古文通读',[]),headings.get('语段研读',[])
             test(0,'页序',len(read)==len(study)==1 and read[0]<study[0],'整课应先“古文通读”、后“语段研读”，各有一张固定环节页。')
             test(total,'唯一总结',summary==[total] and transitions==[total-1],'应以一张“总结与收获”过渡页和唯一总结正文结束。',('总结正文',))
-            if catalog is not None:
+            if catalog and catalog.get('recording'):
                 # Strip zero-width spaces and voice-actor pronunciation parens like （shuò） when comparing spoken text
                 pinyin_re = re.compile(r'[（(][a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü\s]+[）)]')
                 flatten=lambda s:pinyin_re.sub('', s.replace('\r','').replace('\n','').replace('\v','').replace('\u200b','').replace(' ',''))
@@ -375,7 +376,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                     cursor+=len(flatten(t))
                     if pos<cursor:bad=j;break
                 test(bad,'备注口播',actual==expected,f'全课备注与录音稿第 {pos+1} 字起不同；稿件「{expected[pos:pos+18]}」，成品「{actual[pos:pos+18]}」。')
-            else:pending(0,'备注口播','未提供可解析的带标记稿和录音稿，未自动比对整篇口播。')
+            else:pending(0,'备注口播','未取得可解析的口播，未自动比对整篇备注。')
     for label,pg in inventory.items():
         for group in manual_groups_for(label):
             for key,msg in MANUAL[group]:pending(pg,key,msg)

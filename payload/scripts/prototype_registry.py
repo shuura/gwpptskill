@@ -29,8 +29,8 @@ def capacity_profile(kind: str, *, chars: int = 0, lines: int = 0, terms: int = 
         size = chars if chars else lines * 20
         return "S" if size <= 60 else "M" if size <= 110 else "L"
     if kind == "study_split":
-        if terms not in (1, 2, 3): raise ValueError("分栏释词词条数必须为 1–3")
-        return str(terms)
+        if not (1 <= terms <= 5): raise ValueError("分栏释词单板词条数必须为 1–5（超过 4–5 条请翻板清空重排）")
+        return str(min(3, terms))
     if kind == "summary": return "1col" if terms <= 5 else "2col" if terms <= 12 else "3col"
     raise ValueError(f"未知 capacity_profile 类型：{kind}")
 

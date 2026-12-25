@@ -33,12 +33,12 @@ def _is_pinyin_paren_match(text, m):
 
 
 def normalize_pinyin_parens(text):
-    """Normalize parenthesized pinyin annotations like 衣（yì） to compact halfwidth 衣(yì)."""
+    """Normalize parenthesized pinyin annotations like 衣(yì) to Chinese fullwidth 衣（yì）."""
     if not text:
         return text
     def _repl(m):
         if _is_pinyin_paren_match(text, m):
-            return f'({m.group(1)})'
+            return f'（{m.group(1)}）'
         return m.group(0)
     return PINYIN_PAREN_RE.sub(_repl, text)
 

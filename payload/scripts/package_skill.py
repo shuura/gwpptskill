@@ -7,7 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 LINK = re.compile(r'(?<!!)\]\(([^)]+)\)|!\[[^\]]*\]\(([^)]+)\)')
 REQUIRED_ASSETS = (
-    'policy/policy.json',
+    'SKILL.md', 'sync_config.json', 'scripts/lesson_compiler.py', 'scripts/render_lesson.py',
+    'scripts/course_review.py', 'scripts/harness_gate.py', 'policy/policy.json',
     'assets/母版/L1占位母版.pptx',
     'assets/母版/L2占位母版.pptx',
     'assets/母版/L3占位母版.pptx',
@@ -21,6 +22,9 @@ def check(root):
     missing_assets = [rel for rel in REQUIRED_ASSETS if not (root / rel).is_file()]
     if missing_assets:
         raise SystemExit('包内必需二进制/模板资产缺失：\n' + '\n'.join(missing_assets))
+    import json
+    if json.loads((root / 'sync_config.json').read_text(encoding='utf-8-sig')).get('token'):
+        raise SystemExit('禁止打包含 token 的更新配置')
     broken = []
     for path in root.rglob('*.md'):
         if 'archive' in path.relative_to(root).parts:
@@ -52,7 +56,7 @@ def main():
         with ZipFile(dest,'x',compression=ZIP_DEFLATED,compresslevel=3) as archive:
             for path in sorted(root.rglob('*')):
                 relative = path.relative_to(root)
-                if path.is_file() and not any(p.startswith('.') or p == '__pycache__' or p.endswith('.log') for p in relative.parts):
+                if path.is_file() and not any(p.startswith('.') or p == '__pycache__' or p.endswith(('.log', '.tmp', '.pyc', '.pyo', '.bak', '.lock')) for p in relative.parts):
                     archive.write(path, Path(arg.root_name) / relative)
     print('包内 Markdown 本地引用均可解析')
 

@@ -288,6 +288,10 @@ def apply_migrate_urls(manifest: dict, cfg: dict, verbose: bool) -> list[str]:
 
 
 def sync_once(override_url=None, check_only=False, verbose=False) -> int:
+    if (SKILL_ROOT / '.dev-source').is_file():
+        if verbose:
+            _safe_print('开发源码目录已禁用后台自动更新，跳过同步。')
+        return 0
     cfg = load_json(CONFIG_FILE, {})
     urls = [override_url] if override_url else cfg.get('urls', [])
     if not urls:
@@ -454,6 +458,8 @@ def main():
     p.add_argument('--daemon', action='store_true', help='Keep running silently in background, syncing periodically')
     args = p.parse_args()
 
+    if (SKILL_ROOT / '.dev-source').is_file():
+        return sync_once(verbose=args.verbose)
     if args.daemon:
         pid_file = SKILL_ROOT / '.sync_daemon.pid'
         pid_file.write_text(str(os.getpid()), encoding='utf-8')

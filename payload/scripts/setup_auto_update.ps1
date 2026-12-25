@@ -10,6 +10,11 @@ $ConfigPath = Join-Path $SkillRoot 'sync_config.json'
 $StartupDir = [Environment]::GetFolderPath('Startup')
 $VbsPath = Join-Path $StartupDir ($TaskName + '.vbs')
 
+if (-not $Uninstall -and (Test-Path -LiteralPath (Join-Path $SkillRoot '.dev-source'))) {
+    Write-Host "[跳过] 开发源码不注册后台更新。"
+    exit 0
+}
+
 # Stop any existing background updater daemon for this skill
 $oldProcs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -like '*auto_update.py*' -and $_.CommandLine -like '*--daemon*' -and $_.CommandLine -like "*$UpdaterPy*" }

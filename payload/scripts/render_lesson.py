@@ -82,6 +82,8 @@ BRUSH_ID = {
     'orange': 40, 'item34': 40,
     'red': 62, 'item35': 62,
 }
+BRUSH_COLOR = {shape_id: color for color, shape_id in BRUSH_ID.items() if not color.startswith('item')}
+BRUSH_SEAM_OVERLAP = 3.5
 
 # Callout shape IDs on page 1 of 小古文模板素材.pptx (item27..item31)
 CALLOUT_ID = {
@@ -126,7 +128,33 @@ BOARD_KIND_MAP = {
     'item36': 'focus_note', 'focus_note': 'focus_note', 'point_board': 'focus_note', 'explain_board': 'focus_note',
     'item37': 'reading_frame', 'reading_frame': 'reading_frame',
     'item26': 'sequence_card', 'sequence_card': 'sequence_card', 'order_card': 'sequence_card',
+    'badges': 'badges', 'badge': 'badges', 'circle_badges': 'badges',
+    'numbered_list': 'numbered_list', 'numbered': 'numbered_list', 'points_card': 'numbered_list',
 }
+
+# Canonical video-keyframe chrome coordinates (matched across L1/L2/L3/SHARED masters)
+CHROME_BG_RECT = (0.0, 0.0, 960.0, 540.0)
+CHROME_BANNER_RECT = (-0.1, 0.0, 472.5, 86.3)
+CHROME_TITLE_RECT = (155.6, 11.2, 195.0, 41.4)
+CHROME_BAMBOO_RECT = (867.8, 445.6, 92.2, 98.7)
+
+
+def _normalize_chrome(slide, *, bg_name=None, banner_name=None, title_name=None, bamboo_name=None):
+    """Lock recurring chrome shapes to canonical coordinates so slide transitions never flicker."""
+    pairs = (
+        (bg_name, CHROME_BG_RECT),
+        (banner_name, CHROME_BANNER_RECT),
+        (title_name, CHROME_TITLE_RECT),
+        (bamboo_name, CHROME_BAMBOO_RECT),
+    )
+    for nm, rect in pairs:
+        if not nm:
+            continue
+        try:
+            sh = slide.Shapes.Item(nm)
+            set_geometry(sh, *rect)
+        except Exception:
+            pass
 
 
 def _clean_slide_title(title):
@@ -151,18 +179,18 @@ def keep_ids(slide, ids):
 
 
 def _inject_inline_pinyin(def_text, pinyin_str):
-    """Attach inline parenthesized pinyin right after the headword before '：' (e.g. 衣(yì)：穿。)."""
+    """Attach inline Chinese-parenthesized pinyin right after the headword before '：' (e.g. 衣（yì）：穿。)."""
     py = (pinyin_str or '').strip().strip('()（）')
     if not py:
         return normalize_pinyin_parens(def_text)
     norm = normalize_pinyin_parens(def_text)
-    if f'({py})' in norm:
+    if f'（{py}）' in norm:
         return norm
     for sep in ('：', ':'):
         pos = norm.find(sep)
         if pos > 0:
-            return f'{norm[:pos]}({py}){norm[pos:]}'
-    return f'{norm}({py})'
+            return f'{norm[:pos]}（{py}）{norm[pos:]}'
+    return f'{norm}（{py}）'
 
 
 def clone_textbox(dst_slide, src_sh):
@@ -385,7 +413,10 @@ def char_boxes(sh, indices=None, *, full=None, line_edges=False):
             indices.update((a, end - 1))
     rel_boxes = _CHAR_BOXES_CACHE.setdefault(key, {})
     char = None
-    cy_offset = line_pitch - 0.78 * size
+    # Calibrated against PowerPoint PNG ink for BODY (霞鹜文楷 GB). The visual
+    # center moves by 3/4 of a line-pitch change, including on the final line.
+    # BoundHeight also includes paragraph spacing, so it cannot locate this center.
+    cy_offset = 0.75 * line_pitch - 0.36 * size
     boxes = [None] * len(full)
     if indices is None:
         indices = range(len(full))
@@ -433,7 +464,7 @@ def group_lines(boxes):
 def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_height,
                       top_reserve, bottom_reserve, min_side_pad,
                       max_fill_ratio, sz_cands, line_ratio_fn,
-                      width_deltas=None, padding='normal'):
+                      width_deltas=None, padding='normal', lock_size=False, width_offset=0.0):
     """Strict left-aligned breathing-room layout:
     1) Hard minimum left/right/top/bottom breathing margins (never expand outward into margins)
     2) Keep strict left alignment (align=1) + native Kinsoku (no leading punctuation, no manual breaks)
@@ -450,12 +481,13 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
     avail_h = frame_height - top_reserve - bottom_reserve
     frame_cx = frame_left + frame_width / 2.0
 
-    base_w = min(max_w, frame_width * eff_ratio)
+    w_off = float(width_offset or 0.0)
+    base_w = max(min(max_w, 160.0), min(max_w, frame_width * eff_ratio + w_off))
     base_x = frame_cx - base_w / 2.0
 
-    # Keep narrow delta band so sibling slides maintain consistent visual margin width (no sudden skinny column)
+    # Allow small width increases inside max_w to avoid a lone final character.
     if width_deltas is None:
-        width_deltas = (0.0, -8.0, -16.0) if base_w > 450 else (0.0, -6.0)
+        width_deltas = (0.0, 10.0, 20.0, -8.0, -16.0) if base_w > 450 else (0.0, 8.0, -6.0)
 
     line_sig = tuple(round(float(line_ratio_fn(sz)), 4) for sz in sz_cands)
     layout_key = (
@@ -464,7 +496,7 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
         round(float(frame_top), 2), round(float(frame_height), 2),
         round(float(top_reserve), 2), round(float(bottom_reserve), 2),
         round(float(min_side_pad), 2), round(float(max_fill_ratio), 4),
-        tuple(sz_cands), tuple(width_deltas), padding or 'normal', line_sig,
+        tuple(sz_cands), tuple(width_deltas), padding or 'normal', line_sig, bool(lock_size), round(w_off, 2),
     )
 
     def format_body(sz, lr):
@@ -484,14 +516,13 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
     fitting = 0
     set_geometry(sh, base_x, avail_top, base_w, avail_h)
     for sz in sz_cands:
-        if best and best[0] < 10000.0 and (fitting >= 2 or best[0] <= fitting * 18.0):
+        if best and best[0] < 10000.0 and (lock_size or fitting >= 2 or best[0] <= fitting * 18.0):
             break
         lr = line_ratio_fn(sz)
-        sh.Width = base_w
+        sh.Width = min(max_w, base_w + max(width_deltas))
         format_body(sz, lr)
         last_formatted = sz
-        base_h = ink_height(sh)
-        if base_h > avail_h:
+        if ink_height(sh) > avail_h:
             continue
         rank = fitting
         fitting += 1
@@ -501,7 +532,7 @@ def smart_left_layout(sh, text, *, frame_left, frame_width, frame_top, frame_hei
             if not 0 < cw <= max_w or (best and floor >= best[0]):
                 continue
             sh.Width = cw
-            actual_h = ink_height(sh) if dw else base_h
+            actual_h = ink_height(sh)
             if actual_h > avail_h:
                 continue
             lines = native_lines(sh)
@@ -661,16 +692,36 @@ def _frame_rects_for_span(all_lines, sel_lines, font_size):
     return rects
 
 
-DEFAULT_BRUSH_HEIGHT_RATIO = 0.95
+DEFAULT_BRUSH_HEIGHT_RATIO = 1.25
+
+# Three genre-oriented layout starting points (explicit layout_overrides always override per key)
+STYLE_PRESETS = {
+    'lyric_airy': {
+        'fulltext': {'line_spacing_delta': 0.10, 'body_width_delta': -24.0},
+        'study_wide': {'line_spacing_delta': 0.08},
+        'study_split': {'line_spacing_delta': 0.06},
+        'appreciation': {'line_spacing_delta': 0.08},
+        'summary': {'line_spacing_delta': 0.05},
+    },
+    'prose_balanced': {},
+    'long_compact': {
+        'fulltext': {'line_spacing_delta': -0.06, 'body_width_delta': 32.0},
+        'study_wide': {'line_spacing_delta': -0.05},
+        'study_split': {'line_spacing_delta': -0.05},
+        'appreciation': {'line_spacing_delta': -0.05},
+        'summary': {'line_spacing_delta': -0.04},
+    },
+}
 
 LAYOUT_OVERRIDE_FAMILIES = (
     'global', 'fulltext', 'reading', 'study_split', 'study_wide', 'appreciation', 'summary',
 )
 LAYOUT_OVERRIDE_BOUNDS = {
-    'brush_height_ratio': (0.85, 1.15),
+    'brush_height_ratio': (1.05, 1.35),
     'font_size_delta': (-4.0, 4.0),
-    'line_spacing_delta': (-0.15, 0.20),
+    'line_spacing_delta': (-0.15, 0.25),
     'body_y_offset': (-24.0, 24.0),
+    'body_width_delta': (-48.0, 48.0),
     'cite_bottom_pad': (18.0, 56.0),
 }
 
@@ -703,8 +754,227 @@ def validate_layout_overrides(raw):
     return cleaned
 
 
+def resolve_layout_overrides(raw=None, style_preset=None):
+    """Merge an optional genre preset with explicit layout_overrides (explicit values win)."""
+    if style_preset is not None and style_preset not in STYLE_PRESETS:
+        raise ValueError(f'不支持的体裁预设 style_preset：{style_preset}（可选：{" / ".join(STYLE_PRESETS)}）')
+    merged = {fam: dict(cfg) for fam, cfg in STYLE_PRESETS.get(style_preset or 'prose_balanced', {}).items()}
+    explicit = validate_layout_overrides(raw)
+    for fam, cfg in explicit.items():
+        merged.setdefault(fam, {}).update(cfg)
+    return validate_layout_overrides(merged)
+
+
+def _find_shape_by_name(slide, *names):
+    for nm in names:
+        try:
+            return slide.Shapes.Item(nm)
+        except Exception:
+            continue
+    return None
+
+
+def _shape_line_spacing_info(sh):
+    try:
+        tr2 = sh.TextFrame2.TextRange
+        sz = round(float(tr2.Font.Size), 1)
+        pf = tr2.ParagraphFormat
+        lr_within = int(pf.LineRuleWithin)
+        sw = round(float(pf.SpaceWithin or 0.0), 2)
+        if lr_within == 0 and sw > 0:
+            return sz, round(sw / max(1.0, sz), 2), sw
+        return sz, sw if sw > 0 else None, None
+    except Exception:
+        return None, None, None
+
+
+def collect_sample_metrics(deck, sample_pairs, *, style_preset='prose_balanced', effective_overrides=None):
+    """Collect real-ink spatial density & breathing-room metrics for --sample-pages review."""
+    pages = []
+    for sample_idx, (source_page, spec) in enumerate(sample_pairs, 1):
+        sld = deck.Slides.Item(sample_idx)
+        stype = spec.get('type', 'unknown')
+        body_sh = _find_shape_by_name(sld, '全文｜原文', '研读｜原文', '品读｜原文')
+        cite_sh = _find_shape_by_name(sld, '全文｜出处', '研读｜出处', '品读｜出处')
+        frame_sh = _find_shape_by_name(sld, '研读｜左板', '研读｜宽板', '品读｜原文框')
+        reuses_fulltext = bool(stype in ('reading', 'appreciation') and _find_shape_by_name(sld, '全文｜原文') is not None)
+        override_family = 'fulltext' if reuses_fulltext else (stype if stype in LAYOUT_OVERRIDE_FAMILIES else None)
+
+        entry = {
+            'sample_page': sample_idx,
+            'source_page': source_page,
+            'type': stype,
+            'override_family': override_family,
+            'status': '舒展',
+            'hints': [],
+        }
+        if reuses_fulltext:
+            entry['reuses_fulltext'] = True
+
+        if stype == 'summary':
+            u_boxes = [sh for sh in sld.Shapes if (sh.Name or '').startswith('总结｜文言知识')]
+            l_sh = _find_shape_by_name(sld, '总结｜品读收获')
+            h_line = _find_shape_by_name(sld, '总结｜横虚线')
+            usz, _, _ = _shape_line_spacing_info(u_boxes[0]) if u_boxes else (None, None, None)
+            lsz, _, _ = _shape_line_spacing_info(l_sh) if l_sh else (None, None, None)
+            u_ink_h = max((ink_height(b) for b in u_boxes), default=0.0)
+            l_ink_h = ink_height(l_sh) if l_sh else 0.0
+            wrap_extra = 0
+            for b in u_boxes:
+                try:
+                    n_paras = len([x for x in words(b).splitlines() if x.strip()])
+                    n_lns = len(native_lines(b))
+                    wrap_extra += max(0, n_lns - n_paras)
+                except Exception:
+                    pass
+            div_y = round(float(h_line.Top), 1) if h_line is not None else None
+            board_h = 470.6 - 99.1
+            fill = round((u_ink_h + l_ink_h) / board_h, 3)
+            entry.update({
+                'summary_columns': len(u_boxes),
+                'upper_font_size_pt': usz,
+                'lower_font_size_pt': lsz,
+                'upper_wrapped_lines': wrap_extra,
+                'divider_y_pt': div_y,
+                'vertical_fill_ratio': fill,
+            })
+            if fill < 0.35:
+                entry['status'] = '偏空'
+                entry['hints'].append('总结页留白较多，可按需调大 summary.line_spacing_delta 或 summary.font_size_delta')
+            elif fill > 0.82 or wrap_extra >= 2:
+                entry['status'] = '偏紧'
+                entry['hints'].append(f'总结页较满（折行 {wrap_extra} 处），可微调 summary.font_size_delta 或 summary.line_spacing_delta')
+            pages.append(entry)
+            continue
+
+        if body_sh is None:
+            entry['note'] = '无正文框（组件/收束板页，重点查看实图居中与留白）'
+            pages.append(entry)
+            continue
+
+        txt = words(body_sh).strip()
+        sz, lr_mult, lr_pt = _shape_line_spacing_info(body_sh)
+        bl, bt, br, bb = ink_box(body_sh)
+        body_w = round(br - bl, 1)
+        body_h = round(bb - bt, 1)
+        lns = native_lines(body_sh)
+        ln_texts = [ln.Text.rstrip('\r\n') for ln in lns if ln.Text.strip()]
+        ln_widths = [float(ln.BoundWidth) for ln in lns if ln.Text.strip()]
+        n_lines = len(ln_texts)
+        max_lw = max(ln_widths) if ln_widths else 1.0
+        last_ratio = round(ln_widths[-1] / max(1.0, max_lw), 3) if n_lines >= 2 else 1.0
+        chars_cnt = len(re.sub(r'\s+', '', txt))
+        entry.update({
+            'chars': chars_cnt,
+            'font_size_pt': sz,
+            'line_spacing_multiple': lr_mult,
+            'line_count': n_lines,
+            'avg_chars_per_line': round(chars_cnt / max(1, n_lines), 1),
+            'body_width_pt': body_w,
+            'body_height_pt': body_h,
+            'last_line_text': ln_texts[-1] if ln_texts else '',
+            'last_line_fill_ratio': last_ratio,
+        })
+        if lr_pt is not None:
+            entry['line_spacing_pt'] = lr_pt
+
+        cite_ink = ink_box(cite_sh) if cite_sh is not None else None
+        if cite_ink is not None:
+            entry['body_to_cite_gap_pt'] = round(cite_ink[1] - bb, 1)
+
+        if stype == 'fulltext' or reuses_fulltext:
+            usable_top, usable_bot = 76.0, 482.0
+            group_top = bt
+            for nm in ('全文｜篇名', '全文｜作者'):
+                msh = _find_shape_by_name(sld, nm)
+                if msh is not None:
+                    try:
+                        group_top = min(group_top, ink_box(msh)[1])
+                    except Exception:
+                        pass
+            group_bot = max(bb, cite_ink[3]) if cite_ink is not None else bb
+            fill = round((group_bot - group_top) / (usable_bot - usable_top), 3)
+            entry['vertical_fill_ratio'] = fill
+            if cite_ink is not None:
+                entry['cite_bottom_gap_pt'] = round(usable_bot - cite_ink[3], 1)
+            lo_fill, hi_fill = 0.56, 0.88
+        elif frame_sh is not None:
+            fl, ft, fw, fh = geometry(frame_sh)
+            inner_h = max(1.0, fh - 32.0)
+            content_bot = max(bb, cite_ink[3]) if cite_ink is not None else bb
+            fill = round((content_bot - bt) / inner_h, 3)
+            entry['frame_height_pt'] = round(fh, 1)
+            entry['vertical_fill_ratio'] = fill
+            if cite_ink is not None:
+                entry['cite_bottom_gap_pt'] = round((ft + fh - 16.0) - cite_ink[3], 1)
+            lo_fill, hi_fill = 0.42, 0.84
+        else:
+            fill = round(body_h / 360.0, 3)
+            entry['vertical_fill_ratio'] = fill
+            lo_fill, hi_fill = 0.40, 0.84
+
+        if stype == 'study_split':
+            def_sh = _find_shape_by_name(sld, '研读｜释义')
+            if def_sh is not None:
+                dsz, _, _ = _shape_line_spacing_info(def_sh)
+                entry['right_def_font_size_pt'] = dsz
+                entry['right_def_fill_ratio'] = round(ink_height(def_sh) / 190.0, 3)
+
+        fam_label = override_family or stype
+        if fill < lo_fill:
+            entry['status'] = '偏空'
+            entry['hints'].append(f'纵向填充率 {fill:.0%} 偏低，可试调大 {fam_label}.line_spacing_delta 或 {fam_label}.font_size_delta')
+        elif fill > hi_fill:
+            entry['status'] = '偏紧'
+            entry['hints'].append(f'纵向填充率 {fill:.0%} 偏满，可试调小 {fam_label}.line_spacing_delta 或调宽 {fam_label}.body_width_delta')
+
+        b2c = entry.get('body_to_cite_gap_pt')
+        if b2c is not None:
+            if b2c > 68.0:
+                entry['hints'].append(f'正文距出处 {b2c:.0f}pt 偏远，可调大 {fam_label}.line_spacing_delta 或调正 {fam_label}.body_y_offset')
+            elif b2c < 16.0:
+                entry['hints'].append(f'正文距出处 {b2c:.0f}pt 偏近，可调小 {fam_label}.line_spacing_delta 或调负 {fam_label}.body_y_offset')
+
+        if n_lines >= 3 and sum(1 for ch in ln_texts[-1] if '\u4e00' <= ch <= '\u9fff') <= 1:
+            entry['hints'].append(f'末行「{ln_texts[-1]}」仅剩单字孤行，可微调 {fam_label}.body_width_delta 收回')
+
+        pages.append(entry)
+
+    return {
+        'style_preset': style_preset or 'prose_balanced',
+        'effective_overrides': effective_overrides or {},
+        'pages': pages,
+    }
+
+
+def format_sample_metrics_summary(metrics):
+    """Format a compact multi-line Chinese report of sample-page density metrics for console output."""
+    lines = [f'[样页疏密体检] 体裁预设：{metrics.get("style_preset", "prose_balanced")}（共 {len(metrics.get("pages", []))} 页）']
+    for item in metrics.get('pages', []):
+        prefix = f'  S{item["sample_page"]:02d}←P{item["source_page"]:02d} [{item["type"]}]'
+        if item['type'] == 'summary':
+            lines.append(
+                f'{prefix} {item.get("summary_columns", 1)}列 '
+                f'上{item.get("upper_font_size_pt")}pt/下{item.get("lower_font_size_pt")}pt '
+                f'折行{item.get("upper_wrapped_lines", 0)} 填充{item.get("vertical_fill_ratio", 0):.0%} ｜{item["status"]}'
+            )
+        elif 'font_size_pt' not in item:
+            lines.append(f'{prefix} {item.get("note", "无正文框")}')
+        else:
+            lr_s = f'{item["line_spacing_multiple"]}x' if item.get('line_spacing_multiple') else f'{item.get("line_spacing_pt")}pt'
+            gap_s = f' 距出处{item["body_to_cite_gap_pt"]:.0f}pt' if item.get('body_to_cite_gap_pt') is not None else ''
+            rdef_s = f' 右栏{item["right_def_fill_ratio"]:.0%}' if item.get('right_def_fill_ratio') is not None else ''
+            lines.append(
+                f'{prefix} {item["font_size_pt"]}pt/{lr_s} {item["line_count"]}行 '
+                f'末行{item["last_line_fill_ratio"]:.0%} 填充{item["vertical_fill_ratio"]:.0%}{gap_s}{rdef_s} ｜{item["status"]}'
+            )
+        for h in item.get('hints', []):
+            lines.append(f'    ↳ {h}')
+    return '\n'.join(lines)
+
+
 def select_sample_slides(slides):
-    """Select 1 representative slide per layout family for rapid visual polish (~4-6 slides)."""
+    """Select 1 representative slide per layout family for rapid visual polish (~5-7 slides)."""
     chosen = []
     seen_idx = set()
 
@@ -716,26 +986,50 @@ def select_sample_slides(slides):
                 return True
         return False
 
-    # Always include fulltext first so reading / reuse_fulltext slides have fulltext_slide available
+    # Always include fulltext first so reading / reuse_fulltext / title-keeping board slides have fulltext_slide available
     _pick(lambda s: s.get('type') == 'fulltext')
     if not _pick(lambda s: s.get('type') == 'reading' and not s.get('reading_intro') and (s.get('focus') or s.get('marks') or s.get('highlight'))):
         _pick(lambda s: s.get('type') == 'reading')
     if not _pick(lambda s: s.get('type') == 'study_wide' and (s.get('marks') or s.get('highlight'))):
         _pick(lambda s: s.get('type') == 'study_wide')
-    if not _pick(lambda s: s.get('type') == 'study_split' and (s.get('marks') or s.get('highlight')) and s.get('definitions')):
-        _pick(lambda s: s.get('type') == 'study_split')
+    # Pick the densest study_split slide (most definitions, preferring category capsule) to stress-test right board
+    split_cands = [
+        (
+            len(s.get('definitions') or []),
+            1 if (s.get('category') or any(isinstance(d, dict) and d.get('category') for d in (s.get('definitions') or []))) else 0,
+            1 if (s.get('marks') or s.get('highlight')) else 0,
+            -idx,
+            idx,
+            s,
+        )
+        for idx, s in enumerate(slides, 1)
+        if idx not in seen_idx and s.get('type') == 'study_split'
+    ]
+    if split_cands:
+        _, _, _, _, best_idx, best_spec = max(split_cands)
+        chosen.append((best_idx, best_spec))
+        seen_idx.add(best_idx)
     # Cover both bottom-board appreciation and framed/marked appreciation if present
     _pick(lambda s: s.get('type') == 'appreciation' and (s.get('board') or s.get('focus_note')))
     _pick(lambda s: s.get('type') == 'appreciation' and (s.get('require_green_frame') or s.get('marks')))
+    # Include the last standalone board/table closing slide if present (often the fullest state)
+    for idx in range(len(slides), 0, -1):
+        if idx not in seen_idx and slides[idx - 1].get('type') in ('board', 'table'):
+            chosen.append((idx, slides[idx - 1]))
+            seen_idx.add(idx)
+            break
     _pick(lambda s: s.get('type') == 'summary')
     return chosen
 
 
-def brush_rect(line, font_size, fixed_offset=False, height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO):
+def brush_rect(line, font_size, fixed_offset=False, height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO,
+               left_pad=None, right_pad=None):
     x, top, right, bottom = line
     height = font_size * float(height_ratio)
-    padding = max(3.5, font_size * 0.12)
-    width = right - x + padding * 2
+    padding = font_size * 0.10
+    left_pad = padding if left_pad is None else float(left_pad)
+    right_pad = padding if right_pad is None else float(right_pad)
+    width = right - x + left_pad + right_pad
     center_fraction = 0.5
     if fixed_offset:
         upper, lower, offset, alpha = 438 / 628, 206 / 628, min(width / 2, 42333 / 12700), 0.25
@@ -745,28 +1039,89 @@ def brush_rect(line, font_size, fixed_offset=False, height_ratio=DEFAULT_BRUSH_H
         mass = alpha * (first_area + second_area) - alpha ** 2 * overlap_area
         moment = alpha * (first_area * upper / 2 + second_area * (1 + lower) / 2) - alpha ** 2 * overlap_area * (upper + lower) / 2
         center_fraction = moment / mass
-    return x - padding, (top + bottom) / 2 - height * center_fraction, width, height
+    return x - left_pad, (top + bottom) / 2 - height * center_fraction, width, height
 
 
-def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜', frame_proto=None, height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO):
+def brush_gap_is_joinable(text):
+    """Bridge intervening punctuation or spaces, preserving words and ellipses."""
+    punctuation = '，。；：！？、,;:!?“”‘’「」『』（）()《》〈〉—'
+    return all(c in punctuation or (c.isspace() and c not in '\r\n\v') for c in text)
+
+
+def join_brush_segments(segments, full):
+    """Join actual paint on the same line, including the native brush's two paths."""
+    ordered = sorted(segments, key=lambda item: (item['line'][1], item['line'][0]))
+    for left, right in zip(ordered, ordered[1:]):
+        if (abs(left['line'][1] - right['line'][1]) >= 2.0 or
+                left['end'] > right['start'] or
+                not brush_gap_is_joinable(full[left['end']:right['start']])):
+            continue
+        seam = (left['line'][2] + right['line'][0]) / 2
+        lx, ly, lw, lh = left['rect']
+        rx, _, rw, _ = right['rect']
+        left['rect'] = (lx, ly, seam + BRUSH_SEAM_OVERLAP - lx, lh)
+        right_x = seam - BRUSH_SEAM_OVERLAP
+        right['rect'] = (right_x, ly, rx + rw - right_x, lh)
+
+
+def merge_brush_spans(marks_spec, spans, full=None, default_color='orange'):
+    """Merge continuous same-color text, including punctuation between selections."""
+    merged = []
+    brush_groups = {}
+    brush_order = []
+    for item, (start, count) in zip(marks_spec, spans):
+        if count <= 0:
+            continue
+        if isinstance(item, str):
+            mode, color = 'brush', default_color
+        else:
+            mode = item.get('mode', 'brush')
+            color = item.get('color') or default_color
+        if mode == 'frame':
+            merged.append((mode, color, start, count))
+            continue
+        color = BRUSH_COLOR[BRUSH_ID.get(color, 40)]
+        if color not in brush_groups:
+            brush_groups[color] = []
+            brush_order.append(color)
+        brush_groups[color].append((start, start + count))
+    for color in brush_order:
+        intervals = sorted(brush_groups[color])
+        cur_start, cur_end = intervals[0]
+        for next_start, next_end in intervals[1:]:
+            can_join = next_start <= cur_end
+            if not can_join and full is not None and brush_gap_is_joinable(full[cur_end:next_start]):
+                can_join = not any(
+                    a < next_start and b > cur_end
+                    for other_color, other_intervals in brush_groups.items() if other_color != color
+                    for a, b in other_intervals
+                )
+            if can_join:
+                cur_end = max(cur_end, next_end)
+            else:
+                merged.append(('brush', color, cur_start, cur_end - cur_start))
+                cur_start, cur_end = next_start, next_end
+        merged.append(('brush', color, cur_start, cur_end - cur_start))
+    return merged
+
+
+def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜', frame_proto=None,
+                height_ratio=DEFAULT_BRUSH_HEIGHT_RATIO, default_color='orange'):
     """Add native brush highlights or master's native orange dashed frames behind text_sh."""
     if not marks_spec:
         return []
     full = words(text_sh)
     spans = [locate_span(full, item) for item in marks_spec]
     has_frame = any(isinstance(item, dict) and item.get('mode') == 'frame' for item in marks_spec)
-    indices = {i for start, n in spans for i in range(start, start + n)}
+    merged_spans = merge_brush_spans(marks_spec, spans, full=full, default_color=default_color)
+    indices = {i for _, _, start, count in merged_spans for i in range(start, start + count)}
     boxes = char_boxes(text_sh, indices, full=full, line_edges=has_frame)
     all_lines = group_lines(boxes) if has_frame else []
-    font_size = float(text_sh.TextFrame2.TextRange.Font.Size)
+    key, _, _, font_size, _ = _layout_metrics(text_sh, full)
+    phys_spans = _native_line_spans(text_sh, full, key) if not has_frame else []
     all_rects = []
-    idx = 0
-    for item, (start, count) in zip(marks_spec, spans):
-        if isinstance(item, str):
-            mode, color = 'brush', 'orange'
-        else:
-            mode = item.get('mode', 'brush')
-            color = item.get('color', 'orange')
+    draw_items = []
+    for mode, color, start, count in merged_spans:
         sub_spans = [(start, count)] if mode == 'frame' else split_non_ellipsis_spans(full, start, count)
         for s_start, s_count in sub_spans:
             lines = group_lines(boxes[s_start:s_start + s_count])
@@ -774,25 +1129,47 @@ def apply_marks(slide, material, text_sh, marks_spec, prefix='研读｜刷条｜
                 continue
             if mode == 'frame':
                 rects = _frame_rects_for_span(all_lines, lines, font_size)
-                brush_id = None
+                draw_items.extend({'mode': 'frame', 'rect': rect} for rect in rects)
             else:
                 brush_id = BRUSH_ID.get(color, 40)
-                rects = [brush_rect(line, font_size, fixed_offset=True, height_ratio=height_ratio) for line in lines]
-            for rect in rects:
-                idx += 1
-                if mode == 'frame':
-                    if frame_proto is not None:
-                        obj = frame_proto.Duplicate().Item(1)
-                    else:
-                        # Fallback to item37 (material P6 ID 16) so L1/L2/L3 all share the exact standard dashed frame
-                        obj = clone_preinjected(slide, 'M', 6, 16, fallback_deck=material, fallback_paste=paste)
-                    set_geometry(obj, *rect)
-                else:
-                    obj = clone_preinjected(slide, 'M', 2, brush_id, fallback_deck=material, fallback_paste=paste)
-                    set_geometry(obj, *rect)
-                obj.Name = f'{prefix}{idx}'
-                send_behind(slide, obj, text_sh)
-                all_rects.append(rect)
+                for line in lines:
+                    line_indices = [i for i in range(s_start, s_start + s_count)
+                                    if boxes[i] is not None and abs(boxes[i][1] - line[1]) < 2.0]
+                    mid_i = line_indices[0]
+                    phys_idx = next((pi for pi, (pa, pb) in enumerate(phys_spans) if pa <= mid_i < pb), None)
+                    draw_items.append({
+                        'mode': 'brush', 'brush_id': brush_id, 'line': line, 'phys_idx': phys_idx,
+                        'start': line_indices[0], 'end': line_indices[-1] + 1,
+                        'rect': brush_rect(line, font_size, fixed_offset=True, height_ratio=height_ratio),
+                    })
+    # Lock all brush segments sharing the same physical native line to one exact vertical baseline
+    by_phys = {}
+    for item in draw_items:
+        if item['mode'] == 'brush' and item.get('phys_idx') is not None:
+            by_phys.setdefault(item['phys_idx'], []).append(item)
+    for items_on_line in by_phys.values():
+        if len(items_on_line) >= 2:
+            canon_top = sum(it['line'][1] for it in items_on_line) / len(items_on_line)
+            canon_bot = sum(it['line'][3] for it in items_on_line) / len(items_on_line)
+            for it in items_on_line:
+                lx0, _, lx1, _ = it['line']
+                it['line'] = (lx0, canon_top, lx1, canon_bot)
+                it['rect'] = brush_rect(it['line'], font_size, fixed_offset=True, height_ratio=height_ratio)
+    join_brush_segments([item for item in draw_items if item['mode'] == 'brush'], full)
+    for idx, item in enumerate(draw_items, 1):
+        rect = item['rect']
+        if item['mode'] == 'frame':
+            if frame_proto is not None:
+                obj = frame_proto.Duplicate().Item(1)
+            else:
+                # Fallback to item37 for the native dashed frame.
+                obj = clone_preinjected(slide, 'M', 6, 16, fallback_deck=material, fallback_paste=paste)
+        else:
+            obj = clone_preinjected(slide, 'M', 2, item['brush_id'], fallback_deck=material, fallback_paste=paste)
+        set_geometry(obj, *rect)
+        obj.Name = f'{prefix}{idx}'
+        send_behind(slide, obj, text_sh)
+        all_rects.append(rect)
     return all_rects
 
 
@@ -833,7 +1210,7 @@ def apply_inline_notes(slide, text_sh, notes_spec):
         tag.TextFrame2.MarginTop = tag.TextFrame2.MarginBottom = 1
 
 
-def place_inline_capsule(slide, cap_shape, defs_sh, line_index):
+def place_inline_capsule(slide, cap_shape, defs_sh, line_index, *, group_bottom_y=None):
     """Scale native category capsule compactly and place it inline at the right end of the target definition line."""
     # Find the character index of the last non-whitespace char of paragraph `line_index` (0-based)
     full = words(defs_sh)
@@ -847,19 +1224,15 @@ def place_inline_capsule(slide, cap_shape, defs_sh, line_index):
     mid_y = g.BoundTop + g.BoundHeight / 2
     # Slightly smaller than header "词义解释" (146.7 x 32.6, 20pt) so hierarchy is clear yet balanced
     cat_len = max((len(words(leaf).strip()) for leaf in walk_text_shapes(cap_shape) if words(leaf).strip()), default=4)
-    cw, ch = max(96.0, cat_len * 20.0 + 26.0), 29.0
-    if end_x + 12.0 + cw <= 842.0:
-        cx, cy = end_x + 12.0, mid_y - ch / 2
+    cw, ch = max(84.0, cat_len * 18.0 + 14.0), 28.5
+    if end_x + 8.0 + cw <= 846.0:
+        cx, cy = end_x + 8.0, mid_y - ch / 2
     else:
         # Never collide with subsequent definition lines (e.g. 古今异义's second line "(今)…"):
-        # try the last line's right end first, otherwise sit cleanly below all text in defs_sh
-        last_p_idx = len(paras) - 1
-        last_off = sum(len(p) + 1 for p in paras[:last_p_idx])
-        g_last = characters(defs_sh)(*char_span(full, last_off + len(paras[last_p_idx].rstrip()) - 1, 1))
-        if last_p_idx != line_index and (g_last.BoundLeft + g_last.BoundWidth + 12.0 + cw <= 842.0):
-            cx, cy = g_last.BoundLeft + g_last.BoundWidth + 12.0, g_last.BoundTop + g_last.BoundHeight / 2 - ch / 2
-        else:
-            cx, cy = defs_sh.Left, max(g.BoundTop + g_last.BoundHeight, ink_box(defs_sh)[3]) + 10.0
+        # place cleanly below the board group's final text bottom, clamped inside 研读｜词义板
+        base_bot = max(float(group_bottom_y or 0.0), ink_box(defs_sh)[3])
+        cx = defs_sh.Left
+        cy = min(430.0 - ch, base_bot + 10.0)
     set_geometry(cap_shape, cx, cy, cw, ch)
     for leaf in walk_text_shapes(cap_shape):
         if words(leaf).strip():
@@ -868,7 +1241,7 @@ def place_inline_capsule(slide, cap_shape, defs_sh, line_index):
             leaf.TextFrame2.VerticalAnchor = 3
             leaf.TextFrame2.MarginLeft = leaf.TextFrame2.MarginRight = 4
             leaf.TextFrame2.MarginTop = leaf.TextFrame2.MarginBottom = 0
-            leaf.TextFrame2.TextRange.Font.Size = 17.5
+            leaf.TextFrame2.TextRange.Font.Size = 16.5
             leaf.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
             leaf.TextFrame2.TextRange.ParagraphFormat.FirstLineIndent = 0
             leaf.TextFrame2.TextRange.ParagraphFormat.LeftIndent = 0
@@ -878,8 +1251,10 @@ def overlap(a, b, margin=1):
     return min(a[2], b[2]) + margin > max(a[0], b[0]) and min(a[3], b[3]) + margin > max(a[1], b[1])
 
 
-def place_theme_tag(slide, material, spec):
-    """Paste one or more native hierarchy tags (item12..item25 on material P9) preserving tier proportions."""
+def place_theme_tag(slide, material, spec, *, default_style='l1_orange', locked_max_len=None, locked_pos=None):
+    """Paste one or more native hierarchy tags (item12..item25 on material P9) or the fixed top-right
+    sun-dashed viewpoint card (`style: "viewpoint_dashed"`), preserving tier proportions and section-wide locks.
+    """
     if not spec:
         return
     if isinstance(spec, list):
@@ -890,14 +1265,71 @@ def place_theme_tag(slide, material, spec):
                 span_w = 200.0
                 start_x = (960.0 - len(spec) * span_w) / 2 + idx * span_w + 10.0
                 item = {**item, 'pos': [start_x, 76.0]}
-            place_theme_tag(slide, material, item)
+            place_theme_tag(slide, material, item, default_style=default_style)
         return
     if isinstance(spec, str):
-        text, style, pos = spec, 'l1_orange', None
+        text, style, pos = spec, default_style, None
     else:
         text = spec['text']
-        style = spec.get('style', 'l1_orange')
+        style = spec.get('style') or default_style
         pos = spec.get('pos')
+
+    if style in ('viewpoint_dashed', 'card_dashed'):
+        eff_len = max(len(text), int(locked_max_len or 0))
+        if isinstance(pos, (list, tuple)) and len(pos) == 4:
+            tx, ty, tw, th = [float(v) for v in pos]
+        elif isinstance(pos, (list, tuple)) and len(pos) == 2:
+            tx, ty, tw, th = float(pos[0]), float(pos[1]), 302.0, 68.0
+        elif locked_pos is not None:
+            tx, ty, tw, th = locked_pos
+        else:
+            title_right = 556.0
+            title_top = 86.0
+            for meta_nm in ('全文｜篇名', '品读｜篇名', '全文｜作者'):
+                try:
+                    mir = ink_box(slide.Shapes.Item(meta_nm))
+                    title_right = max(title_right, mir[2])
+                    if meta_nm in ('全文｜篇名', '品读｜篇名'):
+                        title_top = mir[1]
+                except Exception:
+                    pass
+            tx = max(584.0, title_right + 24.0)
+            tw = max(140.0, min(302.0, 888.0 - tx))
+            ty = max(69.0, title_top - 4.0)
+            th = 68.0
+            try:
+                body_sh = slide.Shapes.Item('全文｜原文')
+                b_top = ink_box(body_sh)[1]
+                if ty + th > b_top - 8.0:
+                    th = max(48.0, b_top - ty - 10.0)
+            except Exception:
+                pass
+        font_sz = 20 if eff_len <= 12 else (18 if eff_len <= 18 else 16)
+        card = slide.Shapes.AddShape(5, tx, ty, tw, th)
+        card.Name = f'主题标签｜观点卡｜{text[:8]}'
+        card.Fill.Visible = -1
+        card.Fill.ForeColor.RGB = 0xF2FDFF  # BGR for #FFFDF2
+        card.Line.Visible = -1
+        card.Line.ForeColor.RGB = 0x48A8E8  # BGR for #E8A848
+        card.Line.Weight = 1.5
+        try:
+            card.Line.DashStyle = 4
+        except Exception:
+            pass
+        set_text_box(card, text, font=DEFINITION_FACE, size=font_sz, line=round(font_sz * 1.32, 1),
+                     align=2, indent=0, color=DARK, anchor=3)
+        card.TextFrame2.WordWrap = -1
+        card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 14
+        card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 6
+        sun = slide.Shapes.AddShape(9, tx - 8.0, ty - 8.0, 22.0, 22.0)
+        sun.Name = '主题标签｜观点图标'
+        sun.Fill.Visible = -1
+        sun.Fill.ForeColor.RGB = 0x4DB8FF  # BGR for #FFB84D
+        sun.Line.Visible = -1
+        sun.Line.ForeColor.RGB = 0x8AD9FF  # BGR for #FFD98A
+        sun.Line.Weight = 1.5
+        return
+
     ids = HIERARCHY_TAG.get(style, [8])
     is_l3 = style in ('l3_orange', 'l3_green', 'l3_blue', 'item23', 'item24', 'item25')
     is_l2 = style in ('l2_orange', 'l2_green', 'l2_blue', 'item20', 'item21', 'item22')
@@ -907,13 +1339,36 @@ def place_theme_tag(slide, material, spec):
     max_r = max(sh.Left + sh.Width for sh in pasted)
     max_b = max(sh.Top + sh.Height for sh in pasted)
     orig_w, orig_h = max(1.0, max_r - min_l), max(1.0, max_b - min_t)
+    eff_len = max(len(text), int(locked_max_len or 0))
     font_sz = 20 if (is_l2 or is_l3) else 22
-    target_w = max(132.0 if (is_l2 or is_l3) else 176.0, len(text) * (font_sz + 3.0) + (46.0 if (is_l2 or is_l3) else 64.0))
+    target_w = max(132.0 if (is_l2 or is_l3) else 176.0, eff_len * (font_sz + 3.0) + (46.0 if (is_l2 or is_l3) else 64.0))
     target_h = orig_h if is_l3 else (34.0 if is_l2 else 42.0)
     if isinstance(pos, (list, tuple)) and len(pos) == 2:
         tx, ty = float(pos[0]), float(pos[1])
+    elif locked_pos is not None:
+        tx, ty = locked_pos[0], locked_pos[1]
+        if len(locked_pos) == 4:
+            target_w, target_h = locked_pos[2], locked_pos[3]
     else:
-        tx, ty = (960.0 - target_w) / 2, 75.0
+        # If slide keeps a centered lesson title (e.g. fulltext-reused appreciation), place tag in the top-right blank zone beside title
+        t_sh = None
+        for t_nm in ('全文｜篇名', '品读｜篇名'):
+            try:
+                t_sh = slide.Shapes.Item(t_nm)
+                break
+            except Exception:
+                pass
+        if t_sh is not None:
+            t_ir = ink_box(t_sh)
+            right_room = 898.0 - (t_ir[2] + 18.0)
+            if target_w > right_room and font_sz > 18:
+                font_sz = 18
+                target_w = max(124.0, eff_len * (font_sz + 2.2) + 38.0)
+                target_h = min(target_h, 36.0)
+            tx = max(548.0, min(898.0 - target_w, t_ir[2] + 18.0))
+            ty = max(70.0, t_ir[1] + (t_ir[3] - t_ir[1] - target_h) / 2.0)
+        else:
+            tx, ty = (960.0 - target_w) / 2, 75.0
     sx, sy = target_w / orig_w, target_h / orig_h
     for sh in pasted:
         rl, rt = sh.Left - min_l, sh.Top - min_t
@@ -1130,8 +1585,11 @@ def place_callout(slide, material, spec, anchor_rects=None, blocked=None, text_s
     return (x, y, x + w, y + h)
 
 
-def place_structure_label(label, text, rects, blocked):
-    """Position the master's native yellow structure callout near the marked passage without covering body text."""
+def place_structure_label(label, text, rects, blocked, *, fixed_slot=True, title_box=None):
+    """Position the master's native yellow structure callout. Prefers a fixed top-right blank anchor so
+    reading slides do not jump across the canvas; falls back to searching near the marked passage only if occupied.
+    """
+    blocked = list(blocked or []) + [(0.0, 0.0, 480.0, 92.0)]
     label.TextFrame.TextRange.Text = text
     label.Name = '通读｜结构花字'
     sz = label.TextFrame2.TextRange.Font.Size
@@ -1140,28 +1598,40 @@ def place_structure_label(label, text, rects, blocked):
     l, t, r, b = ink_box(label)
     ox, oy = l - label.Left, t - label.Top
     w, h = r - l, b - t
+    if fixed_slot:
+        fx = max(552.0, 882.0 - w)
+        if title_box is not None:
+            fy = max(72.0, (title_box[1] + title_box[3] - h) / 2.0)
+        else:
+            fy = 84.0
+        bb_fix = (fx, fy, fx + w, fy + h)
+        if 520.0 <= fx and fx + w <= 898.0 and 68.0 <= fy and fy + h <= 160.0:
+            if not any(overlap(bb_fix, o, 4) for o in blocked):
+                label.Left, label.Top = fx - ox, fy - oy
+                return
     ar = [(x, y, x + ww, y + hh) for x, y, ww, hh in rects]
     first, last = ar[0], ar[-1]
     top, bottom = first[1], last[3]
     left, right = min(v[0] for v in ar), max(v[2] for v in ar)
     poses = [
-        (first[0], top - h - 6),
-        (right - w, top - h - 6),
+        (first[0], top - h - 10),
+        (right - w, top - h - 10),
+        (max(560.0, 882.0 - w), 84.0),
         (last[2] + 12, (last[1] + last[3] - h) / 2),
-        (left, bottom + 6),
-        (right - w, bottom + 6),
+        (left, bottom + 8),
+        (right - w, bottom + 8),
         (first[0] - w - 10, first[1]),
     ]
     xs = [left, right - w, (left + right - w) / 2, last[2] + 12, first[0] - w - 10]
-    ys = [top - h - 6, bottom + 6, (last[1] + last[3] - h) / 2]
+    ys = [top - h - 10, bottom + 8, (last[1] + last[3] - h) / 2]
     candidates = poses + sorted(((x, y) for x in xs for y in ys),
                                 key=lambda p: min(math.hypot(p[0] - x, p[1] - y) for x, y in poses))
-    # Never cover body text lines; slight frame-edge overlap is allowed.
+    # Never cover body text lines (6pt margin accounts for 3D yellow bevel/stroke); slight frame-edge overlap is allowed.
     for x, y in candidates:
         bb = (x, y, x + w, y + h)
         if x < 62 or y < 70 or x + w > 898 or y + h > 482:
             continue
-        if any(overlap(bb, o, 1) for o in blocked):
+        if any(overlap(bb, o, 6) for o in blocked):
             continue
         label.Left, label.Top = x - ox, y - oy
         return
@@ -1173,7 +1643,7 @@ def place_structure_label(label, text, rects, blocked):
     for gy in range(70, int(482 - h) + 1, 4):
         for gx in range(62, int(898 - w) + 1, 6):
             bb = (gx, gy, gx + w, gy + h)
-            if any(overlap(bb, o, 1) for o in blocked):
+            if any(overlap(bb, o, 5) for o in blocked):
                 continue
             grid.append((math.hypot((gx + w / 2 - cx0) * 0.6, gy + h / 2 - cy0), gx, gy))
     if grid:
@@ -1198,6 +1668,14 @@ def place_title_note(slide, material, spec, default_pos=(568.0, 86.0)):
     w = max(220.0, min(360.0, len(text) * 18.5 + 36.0))
     lines_est = max(1, math.ceil(len(text) / max(1, int((w - 28.0) / 18.5))))
     h = max(46.0, lines_est * 26.0 + 18.0)
+    if pos is None:
+        for t_nm in ('全文｜篇名', '品读｜篇名'):
+            try:
+                t_ir = ink_box(slide.Shapes.Item(t_nm))
+                tx = max(tx, t_ir[2] + 16.0)
+                break
+            except Exception:
+                pass
     tx = min(tx, 900.0 - w)
     set_geometry(shadow, tx + 4.5, ty + 3.0, w, h)
     set_geometry(card, tx, ty, w, h)
@@ -1277,7 +1755,7 @@ def place_syntax_card(slide, material, spec, box=(240.0, 146.0, 480.0, 260.0)):
 
 _BOTTOM_BOARD_KINDS = {
     'character', 'definitions', 'blue_dashed', 'moral', 'idiom', 'allusion',
-    'syntax', 'reading_task', 'question_bar', 'sequence_card', 'focus_note',
+    'syntax', 'reading_task', 'question_bar', 'sequence_card', 'focus_note', 'numbered_list',
 }
 
 _BOTTOM_BOARD_HEIGHT = {
@@ -1315,6 +1793,9 @@ def _detect_bottom_board(spec):
         raw_bkind = (b.get('kind', 'character') if isinstance(b, dict) else 'character')
         btype = BOARD_KIND_MAP.get(raw_bkind, raw_bkind)
         if btype in _BOTTOM_BOARD_KINDS or (btype == 'pin_moral' and isinstance(b, dict) and b.get('pos') == 'bottom'):
+            if btype == 'numbered_list' and isinstance(b, dict):
+                n_items = max(1, len(b.get('slots') or b.get('items') or []))
+                return True, btype, min(164.0, 42.0 + n_items * 40.0)
             return True, btype, _BOTTOM_BOARD_HEIGHT.get(btype, 110.0)
     return False, None, 0.0
 
@@ -1390,8 +1871,110 @@ def _style_question_bar(q, text, *, size=None):
         break
 
 
-def place_board(slide, material, b, layout='bottom', bottom_y=None):
-    """Unified dispatcher for all 11 template boards (item01..item11) + item26 sequence cards.
+def _set_shape_adj(sh, idx, val):
+    """Set rounded-rect/autoshape adjustment via SetItem (indexing Adjustments[1] silently fails in win32com)."""
+    try:
+        sh.Adjustments.SetItem(int(idx), float(val))
+    except Exception:
+        try:
+            sh.Adjustments._oleobj_.Invoke(0, 0, 4, 0, int(idx), float(val))
+        except Exception:
+            pass
+
+
+def _set_soft_shadow(sh, transparency=0.87, blur=10.0, offset_y=2.5, color_bgr=0x376971):
+    try:
+        sh.Shadow.Visible = -1
+        sh.Shadow.Type = 21  # msoShadow21 outer drop shadow
+        sh.Shadow.ForeColor.RGB = color_bgr
+        sh.Shadow.Transparency = float(transparency)
+        sh.Shadow.Blur = float(blur)
+        sh.Shadow.OffsetX = 0.0
+        sh.Shadow.OffsetY = float(offset_y)
+    except Exception:
+        pass
+
+
+def _add_styled_rounded_rect(slide, x, y, w, h, *, fill=None, line_color=None, line_weight=1.0,
+                             dash=None, adj=None, shadow=False, shadow_transparency=0.87, name='card'):
+    sh = slide.Shapes.AddShape(5, float(x), float(y), float(w), float(h))
+    sh.Name = name
+    if adj is not None:
+        _set_shape_adj(sh, 1, adj)
+    if fill is None:
+        sh.Fill.Visible = 0
+    else:
+        sh.Fill.Visible = -1
+        sh.Fill.Solid()
+        sh.Fill.ForeColor.RGB = fill
+    if line_color is None:
+        sh.Line.Visible = 0
+    else:
+        sh.Line.Visible = -1
+        sh.Line.ForeColor.RGB = line_color
+        sh.Line.Weight = float(line_weight)
+        if dash is not None:
+            try:
+                sh.Line.DashStyle = dash
+            except Exception:
+                pass
+    if shadow:
+        _set_soft_shadow(sh, transparency=shadow_transparency, blur=10.0, offset_y=2.5)
+    else:
+        try:
+            sh.Shadow.Visible = 0
+        except Exception:
+            pass
+    return sh
+
+
+def _clear_table_style(tbl):
+    try:
+        tbl.ApplyStyle('{2D5ABB26-0587-4C30-8999-92F81FD0307C}', True)
+    except Exception:
+        pass
+    for attr in ('FirstRow', 'LastRow', 'FirstCol', 'LastCol', 'HorizBanding', 'VertBanding'):
+        try:
+            setattr(tbl, attr, False)
+        except Exception:
+            pass
+
+
+def _slot_key(item):
+    if isinstance(item, dict):
+        return json.dumps(item, ensure_ascii=False, sort_keys=True)
+    return str(item).strip()
+
+
+def _parse_numbered_item(item, default_num):
+    """Normalize a numbered_list entry (dict or str) into (num_str, lead_str, body_str)."""
+    if isinstance(item, dict):
+        num_s = str(item.get('num') if item.get('num') is not None else default_num).strip()
+        lead_s = ''
+        for k in ('title', 'lead', 'keyword', 'label'):
+            if item.get(k):
+                lead_s = str(item[k]).strip()
+                break
+        body_s = ''
+        for k in ('text', 'desc', 'quote', 'body'):
+            if item.get(k):
+                body_s = str(item[k]).strip()
+                break
+        return num_s, lead_s, body_s
+    s = str(item).strip()
+    num_s = str(default_num)
+    for sep in ('：', ':'):
+        pos = s.find(sep)
+        if 0 < pos <= 8 and pos + 1 < len(s):
+            return num_s, s[:pos + 1], s[pos + 1:].strip()
+    pos_dot = s.find('。')
+    if 0 < pos_dot <= 6 and pos_dot + 1 < len(s):
+        return num_s, s[:pos_dot + 1], s[pos_dot + 1:].strip()
+    return num_s, '', s
+
+
+def place_board(slide, material, b, layout='bottom', bottom_y=None, group_lock=None):
+    """Unified dispatcher for all 11 template boards (item01..item11) + item26 sequence cards + circular badges.
     layout: 'bottom' (under fulltext/table) or 'center' (main focal point on slide).
     """
     if not b:
@@ -1410,43 +1993,447 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
     raw_kind = b.get('kind', 'character')
     btype = BOARD_KIND_MAP.get(raw_kind, raw_kind)
     is_bottom = (layout == 'bottom')
+    glock = group_lock if isinstance(group_lock, dict) else {}
 
     def _by(default_y, nh):
         if is_bottom and bottom_y is not None:
             return min(496.0 - nh, max(310.0, float(bottom_y)))
         return default_y
 
+    if btype == 'badges':
+        # Pure native circular badge sequence board (3-5 big pastel circles revealed step by step)
+        all_slots = [str(x).strip() for x in (glock.get('slots') or b.get('slots') or b.get('items') or []) if str(x).strip()]
+        if not all_slots:
+            return
+        if b.get('visible_count') is not None:
+            vis_indices = set(range(max(0, min(len(all_slots), int(b['visible_count'])))))
+        elif b.get('slots') and b.get('items') is not None:
+            want = [str(x).strip() for x in b['items'] if str(x).strip()]
+            vis_indices, used = set(), set()
+            for w_it in want:
+                for s_i, s_txt in enumerate(all_slots):
+                    if s_i not in used and s_txt == w_it:
+                        vis_indices.add(s_i)
+                        used.add(s_i)
+                        break
+        else:
+            vis_indices = set(range(len(all_slots)))
+        has_top_title = any(sh.Name in ('全文｜篇名', '品读｜篇名') for sh in slide.Shapes)
+        has_title = bool(glock.get('has_title', bool(b.get('title'))))
+        has_footer = bool(glock.get('has_footer', bool(b.get('footer'))))
+        n = len(all_slots)
+        diam = 162.0 if n <= 3 else (138.0 if n == 4 else 118.0)
+        gap = 42.0 if n <= 3 else (28.0 if n == 4 else 18.0)
+        total_w = n * diam + (n - 1) * gap
+        start_x = (960.0 - total_w) / 2.0
+        cy_mid = 274.0 if has_top_title else 266.0
+        if has_title and not has_footer:
+            cy_mid += 18.0
+        elif has_footer and not has_title:
+            cy_mid -= 18.0
+        top_y = cy_mid - diam / 2.0
+        if has_top_title:
+            meta_bot = 0.0
+            for meta_nm in ('全文｜篇名', '品读｜篇名', '全文｜作者'):
+                try:
+                    meta_bot = max(meta_bot, ink_box(slide.Shapes.Item(meta_nm))[3])
+                except Exception:
+                    pass
+            if meta_bot > 0.0:
+                min_top = meta_bot + (58.0 if has_title else 16.0)
+                max_top = 478.0 - (48.0 if has_footer else 0.0) - diam
+                top_y = max(top_y, min_top)
+                if top_y > max_top:
+                    top_y = max(min_top, max_top)
+        if b.get('title'):
+            t_sh = slide.Shapes.AddTextbox(1, 120.0, top_y - 54.0, 720.0, 40.0)
+            t_sh.Name = '板子｜徽章标题'
+            set_text_box(t_sh, str(b['title']).strip(), font=DEFINITION_FACE, size=24, line=30,
+                         align=2, indent=0, color=DARK, anchor=3, bold=-1)
+        palette = [
+            (0xE6F4FE, 0x5CADF2),  # warm gold
+            (0xEAF8EC, 0x6DBB72),  # soft sage
+            (0xFCF3EA, 0xD69B5C),  # sky blue
+            (0xEBEEFD, 0x7C84E6),  # soft rose
+        ]
+        max_len = max((len(x) for x in all_slots), default=4)
+        bsz = 22 if (max_len <= 6 and diam >= 138.0) else (19 if max_len <= 8 else 17)
+        for idx_s, txt in enumerate(all_slots):
+            if idx_s not in vis_indices:
+                continue
+            px = start_x + idx_s * (diam + gap)
+            fill_rgb, line_rgb = palette[idx_s % len(palette)]
+            ov = slide.Shapes.AddShape(9, px, top_y, diam, diam)
+            ov.Name = f'板子｜圆徽章｜{idx_s + 1}'
+            ov.Fill.Visible = -1
+            ov.Fill.ForeColor.RGB = fill_rgb
+            ov.Line.Visible = -1
+            ov.Line.ForeColor.RGB = line_rgb
+            ov.Line.Weight = 2.0
+            try:
+                ov.Line.DashStyle = 1
+            except Exception:
+                pass
+            set_text_box(ov, txt, font=DEFINITION_FACE, size=bsz, line=round(bsz * 1.32, 1),
+                         align=2, indent=0, color=DARK, anchor=3, bold=-1)
+            ov.TextFrame2.WordWrap = -1
+            ov.TextFrame2.MarginLeft = ov.TextFrame2.MarginRight = 14
+            ov.TextFrame2.MarginTop = ov.TextFrame2.MarginBottom = 10
+        if b.get('footer'):
+            ft_txt = str(b['footer']).strip()
+            ft_sh = slide.Shapes.AddTextbox(1, 140.0, top_y + diam + 24.0, 680.0, 38.0)
+            ft_sh.Name = '板子｜徽章底评'
+            fsz = 21 if len(ft_txt) <= 18 else 19
+            set_text_box(ft_sh, ft_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.3, 1),
+                         align=2, indent=0, color=RED, anchor=3, bold=-1)
+        return
+
+    if btype == 'numbered_list':
+        # Style 06: double-layer slate-blue dashed rounded card + coral-red numbered circle badges
+        all_raw = list(glock.get('slots') or b.get('slots') or b.get('items') or [])
+        if not all_raw:
+            return
+        if b.get('visible_count') is not None:
+            vis_indices = set(range(max(0, min(len(all_raw), int(b['visible_count'])))))
+        elif b.get('slots') and b.get('items') is not None:
+            want = [_slot_key(x) for x in b['items']]
+            vis_indices, used = set(), set()
+            for w_k in want:
+                for s_i, s_item in enumerate(all_raw):
+                    if s_i not in used and _slot_key(s_item) == w_k:
+                        vis_indices.add(s_i)
+                        used.add(s_i)
+                        break
+        else:
+            vis_indices = set(range(len(all_raw)))
+
+        parsed = [_parse_numbered_item(item, i + 1) for i, item in enumerate(all_raw)]
+        has_top_title = any(sh.Name in ('全文｜篇名', '品读｜篇名') for sh in slide.Shapes)
+        has_title = bool(glock.get('has_title', bool(b.get('title'))))
+        has_footer = bool(glock.get('has_footer', bool(b.get('footer'))))
+
+        C_WHITE = 0xFFFFFF
+        C_BLUE_OUTER = 0xE3D6CA  # BGR for #CAD6E3
+        C_BLUE_DASH = 0xC0A086   # BGR for #86A0C0
+        C_CORAL = 0x677BE0       # BGR for #E07B67
+        C_OLIVE = 0x376971       # BGR for #716937
+
+        n = len(parsed)
+        dot_d = 34.0 if n <= 4 else 30.0
+        max_chars = max((len(ld + bd) for _, ld, bd in parsed), default=8)
+        item_sz = 22.5 if (n <= 3 and max_chars <= 20) else (20.5 if (n <= 4 and max_chars <= 24) else 18.5)
+        est_content_w = dot_d + 18.0 + max_chars * (item_sz * 1.02)
+        ow = max(540.0, min(696.0, est_content_w + 136.0))
+        ox = 476.0 - ow / 2.0
+        inner_avail = ow - 88.0
+        pad_l = min(114.0, max(44.0, (ow - est_content_w) * 0.44)) if est_content_w < inner_avail else 44.0
+        dot_x = ox + pad_l
+        text_x = dot_x + dot_d + 18.0
+        text_w = (ox + ow) - text_x - 36.0
+
+        max_lines = max(
+            1,
+            max(math.ceil(len(ld + bd) * (item_sz * 1.02) / max(120.0, text_w)) for _, ld, bd in parsed),
+        )
+        row_h_est = max(dot_d + 8.0, max_lines * item_sz * 1.42 + 8.0)
+        if max_lines == 1:
+            row_pitch = 62.0 if n <= 3 else (54.0 if n == 4 else 46.0)
+        else:
+            row_pitch = max(66.0, row_h_est + 14.0)
+        title_h = 44.0 if has_title else 0.0
+        footer_h = 42.0 if has_footer else 0.0
+        pad_v = 24.0 if is_bottom else 32.0
+        oh = pad_v * 2.0 + title_h + footer_h + (n - 1) * row_pitch + row_h_est
+        if is_bottom:
+            oh = min(164.0, max(120.0, oh))
+            oy = _by(340.0, oh)
+        elif has_top_title:
+            oh = min(352.0, max(168.0, oh))
+            meta_bot = 0.0
+            for meta_nm in ('全文｜篇名', '品读｜篇名', '全文｜作者'):
+                try:
+                    meta_bot = max(meta_bot, ink_box(slide.Shapes.Item(meta_nm))[3])
+                except Exception:
+                    pass
+            top_lim = max(100.0, meta_bot + 18.0) if meta_bot > 0.0 else 100.0
+            bot_lim = 478.0
+            oy = max(top_lim, min(bot_lim - oh, (top_lim + bot_lim - oh) / 2.0))
+        else:
+            oh = min(352.0, max(168.0, oh))
+            oy = max(96.0, min(476.0 - oh, 282.0 - oh / 2.0))
+
+        _add_styled_rounded_rect(
+            slide, ox, oy, ow, oh,
+            fill=C_WHITE, line_color=C_BLUE_OUTER, line_weight=1.0,
+            adj=0.062, shadow=True, shadow_transparency=0.88, name='板子｜序号外框',
+        )
+        inset = 7.0
+        _add_styled_rounded_rect(
+            slide, ox + inset, oy + inset, ow - 2 * inset, oh - 2 * inset,
+            fill=C_WHITE, line_color=C_BLUE_DASH, line_weight=1.5,
+            dash=4, adj=0.052, shadow=False, name='板子｜序号内虚线框',
+        )
+
+        if b.get('title'):
+            t_sh = slide.Shapes.AddTextbox(1, ox + 28.0, oy + 16.0, ow - 56.0, 34.0)
+            t_sh.Name = '板子｜序号标题'
+            set_text_box(t_sh, str(b['title']).strip(), font='江城圆体 600W', size=21, line=28,
+                         align=2, indent=0, color=C_OLIVE, anchor=3, bold=-1)
+
+        band_top = oy + pad_v + title_h
+        band_bot = oy + oh - pad_v - footer_h
+        block_h = (n - 1) * row_pitch + row_h_est
+        first_mid = band_top + max(0.0, (band_bot - band_top - block_h) / 2.0) + row_h_est / 2.0
+
+        for idx_s, (num_s, lead_s, body_s) in enumerate(parsed):
+            if idx_s not in vis_indices:
+                continue
+            rmid = first_mid + idx_s * row_pitch
+            dot = slide.Shapes.AddShape(9, dot_x, rmid - dot_d / 2.0, dot_d, dot_d)
+            dot.Name = f'板子｜序号圆点｜{idx_s + 1}'
+            dot.Fill.Visible = -1
+            dot.Fill.Solid()
+            dot.Fill.ForeColor.RGB = C_CORAL
+            dot.Line.Visible = 0
+            try:
+                dot.Shadow.Visible = 0
+            except Exception:
+                pass
+            tf_d = dot.TextFrame2
+            tf_d.AutoSize = 0
+            tf_d.WordWrap = 0
+            tf_d.VerticalAnchor = 3
+            tf_d.MarginLeft = tf_d.MarginRight = tf_d.MarginTop = tf_d.MarginBottom = 0
+            tr_d = dot.TextFrame.TextRange
+            tr_d.Text = num_s
+            fd = tr_d.Font
+            fd.Name = fd.NameFarEast = fd.NameAscii = '江城圆体 600W'
+            fd.Size = 18.5 if dot_d >= 34.0 else 16.5
+            fd.Color.RGB = C_WHITE
+            fd.Bold = -1
+            tr_d.ParagraphFormat.Alignment = 2
+
+            tb = slide.Shapes.AddTextbox(1, text_x, rmid - row_h_est / 2.0, text_w, row_h_est)
+            tb.Name = f'板子｜序号正文｜{idx_s + 1}'
+            tb.Fill.Visible = 0
+            tb.Line.Visible = 0
+            tf_t = tb.TextFrame2
+            tf_t.AutoSize = 0
+            tf_t.WordWrap = -1
+            tf_t.VerticalAnchor = 3
+            tf_t.MarginLeft = tf_t.MarginRight = tf_t.MarginTop = tf_t.MarginBottom = 0
+            norm_lead = normalize(lead_s)
+            norm_body = normalize(body_s)
+            full_txt = norm_lead + norm_body
+            tr_t = tb.TextFrame.TextRange
+            tr_t.Text = full_txt
+            tr_t.ParagraphFormat.Alignment = 1
+            tr_t.ParagraphFormat.LineRuleWithin = 0
+            tr_t.ParagraphFormat.SpaceWithin = round(item_sz * 1.40, 1)
+            body_font = BODY if any(q in norm_body for q in ('“', '”', '「', '」')) else DEFINITION_FACE
+            if norm_lead and norm_body:
+                r_ld = tr_t.Characters(1, len(norm_lead))
+                fld = r_ld.Font
+                fld.Name = fld.NameFarEast = fld.NameAscii = '江城圆体 600W'
+                fld.Size = float(item_sz)
+                fld.Color.RGB = RED
+                fld.Bold = -1
+                r_bd = tr_t.Characters(len(norm_lead) + 1, len(norm_body))
+                fbd = r_bd.Font
+                fbd.Name = fbd.NameFarEast = fbd.NameAscii = body_font
+                fbd.Size = float(item_sz)
+                fbd.Color.RGB = DARK
+                fbd.Bold = 0
+            elif norm_lead:
+                fld = tr_t.Font
+                fld.Name = fld.NameFarEast = fld.NameAscii = '江城圆体 600W'
+                fld.Size = float(item_sz)
+                fld.Color.RGB = RED
+                fld.Bold = -1
+            else:
+                fbd = tr_t.Font
+                fbd.Name = fbd.NameFarEast = fbd.NameAscii = body_font
+                fbd.Size = float(item_sz)
+                fbd.Color.RGB = DARK
+                fbd.Bold = 0
+            apply_pinyin_fonts(tb, base_font=body_font if norm_body else DEFINITION_FACE)
+
+        if b.get('footer'):
+            ft_txt = str(b['footer']).strip()
+            ft_sh = slide.Shapes.AddTextbox(1, ox + 28.0, oy + oh - footer_h - 8.0, ow - 56.0, 34.0)
+            ft_sh.Name = '板子｜序号底评'
+            fsz = 20 if len(ft_txt) <= 18 else 18
+            set_text_box(ft_sh, ft_txt, font='江城圆体 600W', size=fsz, line=round(fsz * 1.3, 1),
+                         align=2, indent=0, color=RED, anchor=3, bold=-1)
+        return
+
     if btype == 'character':
-        # item01 = P3 ID 7 (人物板)
+        # item01 = P3 ID 7 (人物板) — supports both compact (name + text) and progressive multi-capsule centered card (items / slots)
         card = clone_preinjected(slide, 'M', 3, 7, fallback_deck=material, fallback_paste=paste)
         parts = list(card.Ungroup()) if card.Type == 6 else [card]
         border = next((p for p in parts if not (p.HasTextFrame and words(p).strip())), parts[0])
         pill = next((p for p in parts if p.HasTextFrame and words(p).strip()), None)
-        if '_stack_rect' in b:
-            cx, cy, nw, nh = b['_stack_rect']
-        elif is_bottom:
-            cx, nw, nh = 200.0, 560.0, 74.0
-            cy = _by(366.0, nh)
+        capsule_slots = [str(x).strip() for x in (glock.get('slots') or b.get('slots') or b.get('items') or []) if str(x).strip()]
+        use_capsule_grid = bool(not is_bottom and '_stack_rect' not in b and capsule_slots)
+        if use_capsule_grid:
+            has_top_title = any(sh.Name in ('全文｜篇名', '品读｜篇名') for sh in slide.Shapes)
+            has_footer = bool(glock.get('has_footer', bool(b.get('footer'))))
+            has_group_boxes = bool(glock.get('has_group_boxes', bool(b.get('group_boxes'))))
+            cx, nw = 168.0, 624.0
+            if has_top_title:
+                meta_bot = 0.0
+                for meta_nm in ('全文｜篇名', '品读｜篇名', '全文｜作者'):
+                    try:
+                        meta_bot = max(meta_bot, ink_box(slide.Shapes.Item(meta_nm))[3])
+                    except Exception:
+                        pass
+                cy = max(186.0, meta_bot + 30.0) if meta_bot > 0.0 else 186.0
+                nh = max(200.0, min(482.0 - cy, 254.0 if has_footer else 228.0))
+            else:
+                cy = 158.0
+                nh = 268.0 if has_footer else 238.0
+            border.Name = '板子｜人物底板'
+            set_geometry(border, cx, cy, nw, nh)
+            # Subtle inner dashed rounded rectangle (double-layer card matching finalized decks)
+            inner_bd = slide.Shapes.AddShape(5, cx + 14.0, cy + 18.0, nw - 28.0, nh - 32.0)
+            inner_bd.Name = '板子｜人物内虚线框'
+            inner_bd.Fill.Visible = 0
+            inner_bd.Line.Visible = -1
+            inner_bd.Line.ForeColor.RGB = 0xE3D6CA  # BGR for #CAD6E3 soft slate-blue
+            inner_bd.Line.Weight = 1.25
+            try:
+                inner_bd.Line.DashStyle = 4
+            except Exception:
+                pass
+            name_txt = b.get('name') or b.get('title') or '人物形象'
+            pill_w = max(136.0, len(name_txt) * 22.0 + 42.0)
+            if pill is not None:
+                pill.Name = '板子｜人物胶囊'
+                pill.TextFrame.TextRange.Text = normalize(name_txt)
+                set_geometry(pill, cx + (nw - pill_w) / 2.0, cy - 20.0, pill_w, 46.0)
+                pill.TextFrame2.WordWrap = 0
+                pill.TextFrame2.TextRange.Font.Size = 22
+                pill.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+                pill.TextFrame2.VerticalAnchor = 3
+                try:
+                    pill.ZOrder(0)  # msoBringToFront so straddling pill sits above inner dashed border
+                except Exception:
+                    pass
+            # Determine which slots are visible on this step (preserving fixed coordinates across progressive steps)
+            if b.get('visible_count') is not None:
+                vis_indices = set(range(max(0, min(len(capsule_slots), int(b['visible_count'])))))
+            elif b.get('slots') and b.get('items') is not None:
+                want = [str(x).strip() for x in b['items'] if str(x).strip()]
+                vis_indices = set()
+                used = set()
+                for w_it in want:
+                    for s_i, s_txt in enumerate(capsule_slots):
+                        if s_i not in used and s_txt == w_it:
+                            vis_indices.add(s_i)
+                            used.add(s_i)
+                            break
+            else:
+                vis_indices = set(range(len(capsule_slots)))
+            # Row partitioning (locked across progressive group so row 1 never shifts when row 2 or group_boxes appears)
+            n_s = len(capsule_slots)
+            rows_cfg = glock.get('rows_layout') or b.get('rows_layout')
+            if isinstance(rows_cfg, list) and rows_cfg and all(isinstance(v, int) and v > 0 for v in rows_cfg) and sum(rows_cfg) == n_s:
+                row_counts = list(rows_cfg)
+            elif n_s <= 3:
+                row_counts = [n_s]
+            elif n_s == 4:
+                row_counts = [2, 2]
+            elif n_s == 5:
+                row_counts = [3, 2]
+            elif n_s == 6:
+                row_counts = [4, 2] if has_group_boxes else [3, 3]
+            else:
+                top_n = math.ceil(n_s / 2)
+                row_counts = [top_n, n_s - top_n]
+            band_top = cy + 44.0
+            band_bot = cy + nh - (64.0 if has_footer else 26.0)
+            n_rows = len(row_counts)
+            pill_h = 38.0
+            row_gap = min(38.0, max(16.0, (band_bot - band_top - n_rows * pill_h) / max(1, n_rows)))
+            total_rows_h = n_rows * pill_h + (n_rows - 1) * row_gap
+            start_ry = band_top + max(0.0, (band_bot - band_top - total_rows_h) * 0.45)
+            row_bboxes = {}
+            cur_slot = 0
+            for r_i, cnt in enumerate(row_counts):
+                row_slots = list(range(cur_slot, cur_slot + cnt))
+                cur_slot += cnt
+                max_len = max((len(capsule_slots[idx_s]) for idx_s in row_slots), default=4)
+                cap_sz = 19 if (cnt >= 4 or max_len >= 6) else 20
+                cap_w = min((nw - 64.0 - (cnt - 1) * 18.0) / max(1, cnt), max(116.0, max_len * (cap_sz + 1.5) + 34.0))
+                col_gap = min(36.0, max(16.0, (nw - 64.0 - cnt * cap_w) / max(1, cnt + 1)))
+                row_total_w = cnt * cap_w + (cnt - 1) * col_gap
+                rx0 = cx + (nw - row_total_w) / 2.0
+                ry = start_ry + r_i * (pill_h + row_gap)
+                row_bboxes[r_i + 1] = (rx0 - 10.0, ry - 7.0, row_total_w + 20.0, pill_h + 14.0)
+                for c_i, idx_s in enumerate(row_slots):
+                    if idx_s not in vis_indices:
+                        continue
+                    c_txt = capsule_slots[idx_s]
+                    px = rx0 + c_i * (cap_w + col_gap)
+                    cap_sh = slide.Shapes.AddShape(5, px, ry, cap_w, pill_h)
+                    cap_sh.Name = f'板子｜特质胶囊｜{idx_s + 1}'
+                    cap_sh.Fill.Visible = -1
+                    cap_sh.Fill.ForeColor.RGB = 0xE6F4FE if r_i % 2 == 0 else 0xEAF8EC  # warm cream-gold / soft sage
+                    cap_sh.Line.Visible = -1
+                    cap_sh.Line.ForeColor.RGB = 0x5CADF2 if r_i % 2 == 0 else 0x6DBB72
+                    cap_sh.Line.Weight = 1.2
+                    set_text_box(cap_sh, c_txt, font=DEFINITION_FACE, size=cap_sz, line=round(cap_sz * 1.25, 1), align=2, color=DARK, anchor=3)
+            # Optional dashed grouping boxes around rows (e.g. [{"row": 1, "color": "orange"}, {"row": 2, "color": "green"}])
+            grp_colors = {'orange': 0x2F82EE, 'green': 0x42BD75, 'blue': 0xF4A548}
+            for g_idx, g_spec in enumerate(b.get('group_boxes') or [], 1):
+                if not isinstance(g_spec, dict):
+                    continue
+                r_no = int(g_spec.get('row', g_idx))
+                if r_no not in row_bboxes:
+                    continue
+                gx, gy, gw, gh = row_bboxes[r_no]
+                g_box = slide.Shapes.AddShape(1, gx, gy, gw, gh)
+                g_box.Name = f'板子｜分组虚线框｜{g_idx}'
+                g_box.Fill.Visible = 0
+                g_box.Line.Visible = -1
+                g_box.Line.ForeColor.RGB = grp_colors.get(g_spec.get('color', 'orange'), 0x2F82EE)
+                g_box.Line.Weight = 1.5
+                try:
+                    g_box.Line.DashStyle = 4
+                except Exception:
+                    pass
+            if b.get('footer'):
+                ft_txt = str(b['footer']).strip()
+                ft_sh = slide.Shapes.AddTextbox(1, cx + 32.0, cy + nh - 54.0, nw - 64.0, 36.0)
+                ft_sh.Name = '板子｜人物底评'
+                fsz = 21 if len(ft_txt) <= 18 else 19
+                set_text_box(ft_sh, ft_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.3, 1), align=2, color=RED, anchor=3, bold=-1)
         else:
-            cx, cy, nw, nh = 170.0, 204.0, 620.0, 118.0
-        border.Name = '板子｜人物底板'
-        set_geometry(border, cx, cy, nw, nh)
-        name_txt = b.get('name', '')
-        pill_w = max(104.0, len(name_txt) * 20.0 + 34.0)
-        if pill is not None:
-            pill.Name = '板子｜人物胶囊'
-            pill.TextFrame.TextRange.Text = normalize(name_txt)
-            set_geometry(pill, cx + 22.0, cy + (nh - 36.0) / 2, pill_w, 36.0)
-            pill.TextFrame2.WordWrap = 0
-            pill.TextFrame2.TextRange.Font.Size = 20
-            pill.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
-            pill.TextFrame2.VerticalAnchor = 3
-        if b.get('text'):
-            tb = slide.Shapes.AddTextbox(1, cx + pill_w + 38.0, cy + 8.0, nw - pill_w - 56.0, nh - 16.0)
-            tb.Name = '板子｜人物评价'
-            eval_txt = b['text']
-            tsz = 23 if len(eval_txt) <= 16 else (20 if len(eval_txt) <= 30 else 18)
-            set_text_box(tb, eval_txt, font=DEFINITION_FACE, size=tsz, line=round(tsz * 1.35, 1), align=1, color=RED, anchor=3)
+            if '_stack_rect' in b:
+                cx, cy, nw, nh = b['_stack_rect']
+            elif is_bottom:
+                cx, nw, nh = 200.0, 560.0, 74.0
+                cy = _by(366.0, nh)
+            else:
+                cx, cy, nw, nh = 170.0, 204.0, 620.0, 118.0
+            border.Name = '板子｜人物底板'
+            set_geometry(border, cx, cy, nw, nh)
+            name_txt = b.get('name', '')
+            pill_w = max(104.0, len(name_txt) * 20.0 + 34.0)
+            if pill is not None:
+                pill.Name = '板子｜人物胶囊'
+                pill.TextFrame.TextRange.Text = normalize(name_txt)
+                set_geometry(pill, cx + 22.0, cy + (nh - 36.0) / 2, pill_w, 36.0)
+                pill.TextFrame2.WordWrap = 0
+                pill.TextFrame2.TextRange.Font.Size = 20
+                pill.TextFrame2.TextRange.ParagraphFormat.Alignment = 2
+                pill.TextFrame2.VerticalAnchor = 3
+            if b.get('text'):
+                tb = slide.Shapes.AddTextbox(1, cx + pill_w + 38.0, cy + 8.0, nw - pill_w - 56.0, nh - 16.0)
+                tb.Name = '板子｜人物评价'
+                eval_txt = b['text']
+                tsz = 23 if len(eval_txt) <= 16 else (20 if len(eval_txt) <= 30 else 18)
+                set_text_box(tb, eval_txt, font=DEFINITION_FACE, size=tsz, line=round(tsz * 1.35, 1), align=1, color=RED, anchor=3)
 
     elif btype in ('definitions', 'blue_dashed'):
         # item02 = P3 ID 16 (道理板·蓝色虚线 / 品读释义小板)
@@ -1474,16 +2461,24 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
             body_str = b.get('text', '')
             indent_val = 42 if len(body_str) > 24 else 0
             font_face = DEFINITION_FACE
-        for dsz in (22, 20, 18.5, 17, 15.5, 14):
-            set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=1, indent=indent_val, anchor=3)
+        if glock.get('font_size') is not None:
+            dsz = float(glock['font_size'])
+            use_align = int(glock.get('align', 1))
+            use_indent = float(glock.get('indent', indent_val))
+            set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=use_align, indent=use_indent, anchor=3)
             card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
             card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
-            if not body_str or (ink_height(card) <= nh - 16):
-                break
-        if body_str and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(card)) <= 1:
-            set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=2, indent=0, anchor=3)
-            card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
-            card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
+        else:
+            for dsz in (22, 20, 18.5, 17, 15.5, 14):
+                set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=1, indent=indent_val, anchor=3)
+                card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
+                card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
+                if not body_str or (ink_height(card) <= nh - 16):
+                    break
+            if body_str and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(card)) <= 1:
+                set_text_box(card, body_str, font=font_face, size=dsz, line=round(dsz * 1.42, 1), align=2, indent=0, anchor=3)
+                card.TextFrame2.MarginLeft = card.TextFrame2.MarginRight = 20
+                card.TextFrame2.MarginTop = card.TextFrame2.MarginBottom = 10
 
     elif btype == 'question_bar':
         # item03 = P4 ID 15 (提问横条)
@@ -1563,12 +2558,17 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         elif b.get('text'):
             lines.append(b['text'])
         body_str = '\r'.join(lines)
-        for isz in (24, 22, 20, 18):
-            set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, color=DARK, anchor=3)
-            if ink_height(tb) <= bh - 24:
-                break
-        if body_str and not b.get('title') and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(tb)) <= 1:
-            set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=2, indent=0, color=DARK, anchor=3)
+        if glock.get('font_size') is not None:
+            isz = float(glock['font_size'])
+            use_align = int(glock.get('align', 1))
+            set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=use_align, indent=0, color=DARK, anchor=3)
+        else:
+            for isz in (24, 22, 20, 18):
+                set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, color=DARK, anchor=3)
+                if ink_height(tb) <= bh - 24:
+                    break
+            if body_str and not b.get('title') and not b.get('items') and '\r' not in normalize(body_str) and len(native_lines(tb)) <= 1:
+                set_text_box(tb, body_str, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=2, indent=0, color=DARK, anchor=3)
         if b.get('title'):
             p1 = tb.TextFrame2.TextRange.Paragraphs.Item(1)
             p1.Font.Fill.ForeColor.RGB = RED
@@ -1637,16 +2637,29 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         label_txt = b.get('label', '道理：')
         body_txt = b.get('text', '')
         full_pin = f'{label_txt}\r{body_txt}' if label_txt else body_txt
-        for psz in sz_choices:
+        pin_is_bottom = bool(is_bottom or b.get('pos') == 'bottom')
+        if glock.get('font_size') is not None:
+            psz = float(glock['font_size'])
             set_text_box(txt_sh, full_pin, font=BODY, size=psz, line=round(psz * 1.40, 1), align=1, indent=psz * 2, color=DARK, anchor=1)
             if label_txt:
                 p1 = txt_sh.TextFrame2.TextRange.Paragraphs.Item(1)
                 p1.ParagraphFormat.FirstLineIndent = 0
                 p1.Font.Name = p1.Font.NameFarEast = BODY
                 p1.Font.Size = psz + 1
-                p1.Font.Fill.ForeColor.RGB = RED  # Matches new 2026-12-04 template item10 native text style
-            if ink_height(txt_sh) <= inner_h:
-                break
+                p1.Font.Fill.ForeColor.RGB = RED
+        else:
+            for psz in sz_choices:
+                set_text_box(txt_sh, full_pin, font=BODY, size=psz, line=round(psz * 1.40, 1), align=1, indent=psz * 2, color=DARK, anchor=1)
+                if label_txt:
+                    p1 = txt_sh.TextFrame2.TextRange.Paragraphs.Item(1)
+                    p1.ParagraphFormat.FirstLineIndent = 0
+                    p1.Font.Name = p1.Font.NameFarEast = BODY
+                    p1.Font.Size = psz + 1
+                    p1.Font.Fill.ForeColor.RGB = RED  # Matches new 2026-12-04 template item10 native text style
+                if ink_height(txt_sh) <= inner_h:
+                    break
+        if not pin_is_bottom and ink_height(txt_sh) < inner_h * 0.55:
+            txt_sh.TextFrame2.VerticalAnchor = 3
 
     elif btype == 'focus_note':
         # item36 = P5 ID 10 (非翻译解释板／点题板): keep top-left icon original aspect ratio, resize frames + text
@@ -1675,25 +2688,35 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         norm_body = normalize(body_txt)
         sym_x, sym_w = bx + 64.0, bw - 112.0  # centered on card [bx+16, bx+bw] while clearing top-left icon
         ml_x, ml_w = bx + 76.0, bw - 96.0
-        placed_single = False
-        if norm_body and '\r' not in norm_body:
-            set_geometry(txt_sh, sym_x, by + 18.0, sym_w, bh - 24.0)
-            for fsz in (22, 20, 18.5):
-                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
-                             align=2, indent=0, color=DARK, anchor=3)
-                if len(native_lines(txt_sh)) <= 1 and ink_height(txt_sh) <= bh - 24.0:
-                    placed_single = True
-                    break
-        if not placed_single:
-            set_geometry(txt_sh, ml_x, by + 18.0, ml_w, bh - 24.0)
-            for fsz in (22, 20, 18.5, 17):
-                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
-                             align=1, indent=0, color=DARK, anchor=3)
-                if ink_height(txt_sh) <= bh - 24.0:
-                    break
-            if norm_body and '\r' not in norm_body and len(native_lines(txt_sh)) <= 1:
-                set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
-                             align=2, indent=0, color=DARK, anchor=3)
+        if glock.get('font_size') is not None:
+            fsz = float(glock['font_size'])
+            use_align = int(glock.get('align', 1))
+            if use_align == 2:
+                set_geometry(txt_sh, sym_x, by + 18.0, sym_w, bh - 24.0)
+            else:
+                set_geometry(txt_sh, ml_x, by + 18.0, ml_w, bh - 24.0)
+            set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                         align=use_align, indent=0, color=DARK, anchor=3)
+        else:
+            placed_single = False
+            if norm_body and '\r' not in norm_body:
+                set_geometry(txt_sh, sym_x, by + 18.0, sym_w, bh - 24.0)
+                for fsz in (22, 20, 18.5):
+                    set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                                 align=2, indent=0, color=DARK, anchor=3)
+                    if len(native_lines(txt_sh)) <= 1 and ink_height(txt_sh) <= bh - 24.0:
+                        placed_single = True
+                        break
+            if not placed_single:
+                set_geometry(txt_sh, ml_x, by + 18.0, ml_w, bh - 24.0)
+                for fsz in (22, 20, 18.5, 17):
+                    set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                                 align=1, indent=0, color=DARK, anchor=3)
+                    if ink_height(txt_sh) <= bh - 24.0:
+                        break
+                if norm_body and '\r' not in norm_body and len(native_lines(txt_sh)) <= 1:
+                    set_text_box(txt_sh, body_txt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1),
+                                 align=2, indent=0, color=DARK, anchor=3)
 
     elif btype == 'reading_frame':
         # item37 = P6 ID 16 (全文通读·虚线框)
@@ -1713,8 +2736,95 @@ def place_board(slide, material, b, layout='bottom', bottom_y=None):
         place_sequence_cards(slide, material, cards, default_y=_by(338.0, 146.0) if is_bottom else 160.0)
 
 
-def place_native_table(slide, spec, box=(136.0, 146.0, 688.0, 256.0)):
-    """Create a 100% native editable PowerPoint table styled cleanly for classical Chinese lessons."""
+def _compute_table_layout(all_rows, has_headers, tw, *, has_bottom=False, has_tag=False):
+    """Compute locked column weights, font size, header/row heights, and optically centered box."""
+    n_rows = max(1, len(all_rows))
+    n_cols = max((len(r) for r in all_rows), default=1)
+    n_data = max(1, n_rows - (1 if has_headers else 0))
+
+    def _cell_longest_line(val):
+        lines = str(val).replace('\r\n', '\n').replace('\r', '\n').split('\n')
+        return max((len(ln) for ln in lines), default=0)
+
+    col_max_lines = []
+    col_weights = []
+    for c in range(n_cols):
+        max_len = max((_cell_longest_line(r[c]) if c < len(r) else 2) for r in all_rows)
+        col_max_lines.append(max_len)
+        col_weights.append(max(3.5, min(26.0, float(max_len) + 1.5)))
+    max_cell_chars = max((len(str(cell)) for r in all_rows for cell in r), default=0)
+    if n_rows >= 6 or max_cell_chars > 36:
+        cell_sz = 18
+    elif n_rows == 5 or max_cell_chars > 24:
+        cell_sz = 20
+    else:
+        cell_sz = 22
+    # Prevent short label/header columns (<=6 chars/line) from orphan-wrapping like "屠户态/度"
+    # when paired with a wider multi-line description column.
+    if n_cols >= 2:
+        total_wt = sum(col_weights)
+        est_widths = [tw * (w / total_wt) for w in col_weights]
+        min_req = []
+        for c, max_len in enumerate(col_max_lines):
+            if 1 <= max_len <= 6:
+                min_req.append(max_len * (cell_sz * 1.06) + 28.0)
+            else:
+                min_req.append(64.0)
+        if sum(min_req) <= tw:
+            locked_total = 0.0
+            flex_wt = 0.0
+            for c in range(n_cols):
+                if est_widths[c] < min_req[c]:
+                    est_widths[c] = min_req[c]
+                    locked_total += min_req[c]
+                else:
+                    flex_wt += col_weights[c]
+            if locked_total > 0.0 and flex_wt > 0.0:
+                rem = max(0.0, tw - locked_total)
+                for c in range(n_cols):
+                    if col_max_lines[c] > 6 or est_widths[c] > min_req[c]:
+                        est_widths[c] = rem * (col_weights[c] / flex_wt)
+                scale = sum(col_weights) / max(1.0, sum(est_widths))
+                col_weights = [round(w * scale, 4) for w in est_widths]
+    hdr_h = (52.0 if cell_sz >= 21 else (48.0 if cell_sz >= 20 else 44.0)) if has_headers else 0.0
+    if has_bottom:
+        band_top = 128.0 if has_tag else 102.0
+        band_bot = 338.0
+        max_inner_h = 200.0
+    elif has_tag:
+        band_top = 134.0
+        band_bot = 466.0
+        max_inner_h = 290.0
+    else:
+        band_top = 98.0
+        band_bot = 466.0
+        max_inner_h = 316.0
+
+    avail_data_h = max(38.0, max_inner_h - hdr_h)
+    row_h = max(38.0, min(72.0, avail_data_h / n_data))
+    total_wt = sum(col_weights)
+    max_est_lines = 1
+    data_rows = all_rows[1:] if has_headers else all_rows
+    for r in data_rows:
+        for c in range(n_cols):
+            val = str(r[c]) if c < len(r) else ''
+            if not val:
+                continue
+            cw_pt = max(60.0, tw * (col_weights[c] / total_wt) - 24.0)
+            est_lines = 0
+            for para in val.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+                est_lines += max(1, math.ceil(len(para) * (cell_sz * 1.02) / cw_pt))
+            max_est_lines = max(max_est_lines, est_lines)
+    if max_est_lines > 1:
+        row_h = min(avail_data_h / n_data, max(row_h, max_est_lines * cell_sz * 1.42 + 16.0))
+    final_tbl_h = hdr_h + n_data * row_h
+    band_mid = (band_top + band_bot) / 2.0
+    top_y = max(band_top + 14.0, min(band_bot - 14.0 - final_tbl_h, band_mid - final_tbl_h / 2.0))
+    return col_weights, cell_sz, hdr_h, row_h, top_y, final_tbl_h
+
+
+def place_native_table(slide, spec, box=(134.0, 148.0, 684.0, 268.0), table_lock=None):
+    """Create a framed olive-sage rounded card wrapping a pure-white hairline native PowerPoint table (Style 01)."""
     if not spec:
         return None
     headers = spec.get('headers') or []
@@ -1723,81 +2833,122 @@ def place_native_table(slide, spec, box=(136.0, 146.0, 688.0, 256.0)):
     require(all_rows and all_rows[0], 'table 需要非空 rows')
     n_rows = len(all_rows)
     n_cols = max(len(r) for r in all_rows)
+    has_headers = bool(headers)
     tx, ty, tw, th = box
     if isinstance(spec.get('box'), (list, tuple)) and len(spec['box']) == 4:
         tx, ty, tw, th = [float(v) for v in spec['box']]
 
-    tbl_sh = slide.Shapes.AddTable(n_rows, n_cols, tx, ty, tw, th)
+    tlock = table_lock if isinstance(table_lock, dict) else {}
+    if tlock.get('col_weights') and len(tlock['col_weights']) >= n_cols:
+        col_weights = list(tlock['col_weights'][:n_cols])
+        cell_sz = int(tlock['cell_sz'])
+        hdr_h = float(tlock.get('hdr_h', 52.0 if has_headers else 0.0)) if has_headers else 0.0
+        row_h = float(tlock['row_h'])
+        cur_tbl_h = hdr_h + len(rows) * row_h
+    else:
+        col_weights, cell_sz, hdr_h, row_h, _, _ = _compute_table_layout(all_rows, has_headers, tw)
+        n_data = max(1, n_rows - (1 if has_headers else 0))
+        if n_data * row_h + hdr_h > th:
+            row_h = max(34.0, (th - hdr_h) / n_data)
+        cur_tbl_h = hdr_h + len(rows) * row_h if has_headers else n_rows * row_h
+
+    # Palette (Style 01: olive-sage rounded frame + pure white hairline native table, no zebra striping)
+    C_GREEN_LIGHT = 0xE3F4ED  # BGR for #EDF4E3
+    C_GREEN_TINT = 0xF0FAF6   # BGR for #F6FAF0
+    C_GREEN_LINE = 0xBCD3C8   # BGR for #C8D3BC
+    C_GREEN_FRAME = 0xA7C7B9  # BGR for #B9C7A7
+    C_OLIVE = 0x376971        # BGR for #716937
+    C_WHITE = 0xFFFFFF
+
+    pad = 14.0
+    _add_styled_rounded_rect(
+        slide, tx - pad, ty - pad, tw + 2 * pad, cur_tbl_h + 2 * pad,
+        fill=C_GREEN_LIGHT, line_color=C_GREEN_FRAME, line_weight=1.75,
+        adj=0.042, shadow=True, shadow_transparency=0.87, name='表格｜外框',
+    )
+
+    tbl_sh = slide.Shapes.AddTable(n_rows, n_cols, tx, ty, tw, cur_tbl_h)
     tbl_sh.Name = '课件｜原生表格'
     tbl = tbl_sh.Table
+    _clear_table_style(tbl)
 
-    # Proportional column widths (with sensible minimum width so short 2-char columns stay neat)
-    col_weights = []
-    for c in range(n_cols):
-        max_len = max((len(str(r[c])) if c < len(r) else 2) for r in all_rows)
-        col_weights.append(max(3.5, min(26.0, float(max_len) + 1.5)))
     total_wt = sum(col_weights)
     for c in range(n_cols):
         tbl.Columns.Item(c + 1).Width = tw * (col_weights[c] / total_wt)
 
-    # Choose uniform comfortable font size based on row count & cell text density
-    max_cell_chars = max(len(str(cell)) for r in all_rows for cell in r)
-    if n_rows >= 6 or max_cell_chars > 36:
-        cell_sz = 18
-    elif n_rows == 5 or max_cell_chars > 24:
-        cell_sz = 20
-    else:
-        cell_sz = 22
-
     hl_rows = spec.get('highlight_rows') or ([spec['highlight_row']] if spec.get('highlight_row') else [])
     hl_set = set(hl_rows)  # 1-based data row indices (excluding header if headers is provided)
 
-    BORDER_RGB = 0x9CB5D5   # BGR for #D5B59C warm classical border
-    HEADER_BG = 0xC8E2F5    # BGR for #F5E2C8 warm sand header
-    ROW_EVEN_BG = 0xF8FDFF  # BGR for #FFFDF8 warm ivory
-    ROW_ODD_BG = 0xEAF5FB   # BGR for #FBF5EA soft parchment
-    HL_BG = 0xB8E4FF        # BGR for #FFE4B8 warm active highlight
+    raw_hl_col = spec.get('highlight_col')
+    if isinstance(raw_hl_col, int):
+        hl_cols = {raw_hl_col}
+    elif isinstance(raw_hl_col, (list, tuple, set)):
+        hl_cols = {int(v) for v in raw_hl_col}
+    elif n_cols == 2:
+        hl_cols = {2} if col_weights[0] > col_weights[1] else {1}
+    elif n_cols >= 3:
+        hl_cols = {2} if col_weights[1] <= 9.5 else {1}
+    else:
+        hl_cols = {1}
 
-    row_h = max(36.0, min(68.0, th / n_rows))
+    quote_hdr_kw = ('原文', '原句', '诗句', '文句', '名句', '例句')
+    hdr_sz = max(18, cell_sz - 1)
     for r_idx, row_vals in enumerate(all_rows, 1):
-        tbl.Rows.Item(r_idx).Height = row_h
-        is_hdr = bool(headers and r_idx == 1)
-        data_idx = (r_idx - 1) if headers else r_idx
+        is_hdr = bool(has_headers and r_idx == 1)
+        tbl.Rows.Item(r_idx).Height = hdr_h if is_hdr else row_h
+        data_idx = (r_idx - 1) if has_headers else r_idx
         is_hl = (not is_hdr) and (data_idx in hl_set)
         for c_idx in range(1, n_cols + 1):
             val = str(row_vals[c_idx - 1]) if c_idx - 1 < len(row_vals) else ''
             cell = tbl.Cell(r_idx, c_idx)
             sh = cell.Shape
             sh.Fill.Visible = -1
+            sh.Fill.Solid()
             if is_hdr:
-                sh.Fill.ForeColor.RGB = HEADER_BG
+                sh.Fill.ForeColor.RGB = C_GREEN_LIGHT
             elif is_hl:
-                sh.Fill.ForeColor.RGB = HL_BG
+                sh.Fill.ForeColor.RGB = C_GREEN_TINT
             else:
-                sh.Fill.ForeColor.RGB = ROW_EVEN_BG if data_idx % 2 == 1 else ROW_ODD_BG
+                sh.Fill.ForeColor.RGB = C_WHITE
             for b_dir in (1, 2, 3, 4):
                 try:
                     bd = cell.Borders.Item(b_dir)
                     bd.Visible = -1
-                    bd.ForeColor.RGB = BORDER_RGB
-                    bd.Weight = 1.25
+                    if is_hdr and b_dir == 3:
+                        bd.ForeColor.RGB = C_GREEN_FRAME
+                        bd.Weight = 1.25
+                    else:
+                        bd.ForeColor.RGB = C_GREEN_LINE
+                        bd.Weight = 0.75
                 except Exception:
                     pass
-            is_short_col = (col_weights[c_idx - 1] <= 7.5) or is_hdr
-            set_text_box(
-                sh,
-                val,
-                font='江城圆体 600W' if is_hdr else BODY,
-                size=cell_sz,
-                line=round(cell_sz * 1.32, 1),
-                align=2 if is_short_col else 1,
-                indent=0,
-                color=RED if (is_hl and c_idx == 1) else DARK,
-                anchor=3,
-                bold=-1 if is_hdr else 0,
-            )
-            sh.TextFrame2.MarginLeft = sh.TextFrame2.MarginRight = 10
-            sh.TextFrame2.MarginTop = sh.TextFrame2.MarginBottom = 5
+            hdr_label = str(headers[c_idx - 1]) if (has_headers and c_idx - 1 < len(headers)) else ''
+            is_quote_col = any(kw in hdr_label for kw in quote_hdr_kw) or any(q in val for q in ('“', '”', '「', '」'))
+            is_short_col = (not is_hdr) and (col_weights[c_idx - 1] <= 8.5) and (not is_quote_col)
+            if is_hdr:
+                set_text_box(
+                    sh, val, font='江城圆体 600W', size=hdr_sz,
+                    line=round(hdr_sz * 1.32, 1), align=2, indent=0,
+                    color=C_OLIVE, anchor=3, bold=-1,
+                )
+                sh.TextFrame2.MarginLeft = sh.TextFrame2.MarginRight = 10.0
+                sh.TextFrame2.MarginTop = sh.TextFrame2.MarginBottom = 5.0
+            else:
+                is_hl_key = is_hl and (c_idx in hl_cols)
+                cell_font = '江城圆体 600W' if is_hl_key else (BODY if is_quote_col else DEFINITION_FACE)
+                set_text_box(
+                    sh, val, font=cell_font, size=cell_sz,
+                    line=round(cell_sz * 1.38, 1),
+                    align=2 if is_short_col else 1, indent=0,
+                    color=RED if is_hl_key else DARK,
+                    anchor=3, bold=-1 if is_hl_key else 0,
+                )
+                if is_short_col:
+                    sh.TextFrame2.MarginLeft = sh.TextFrame2.MarginRight = 10.0
+                else:
+                    sh.TextFrame2.MarginLeft = 26.0
+                    sh.TextFrame2.MarginRight = 16.0
+                sh.TextFrame2.MarginTop = sh.TextFrame2.MarginBottom = 5.0
     return tbl_sh
 
 
@@ -1827,13 +2978,15 @@ def _visual_ink_right(sh):
     return left + _INK_RIGHT_CACHE[key]
 
 
-def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0, body_sh=None):
-    """Anchor '——选自《……》' to body text's visual rightmost ink edge (fallback to board inner right)."""
+def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0, body_sh=None, lock_to_frame=True):
+    """Anchor '——选自《……》' strictly to the locked container frame right inner padding.
+    Set lock_to_frame=False only when caller explicitly wants text-edge tracking.
+    """
     mark = cite_sh.TextFrame2.TextRange
     cite_ink_r = _visual_ink_right(cite_sh)
     board_limit = board_left + board_width - right_pad
     target_right = board_limit
-    if body_sh is not None:
+    if not lock_to_frame and body_sh is not None:
         try:
             body_ink_r = _visual_ink_right(body_sh)
             if body_ink_r > board_left + board_width * 0.50:
@@ -1847,21 +3000,16 @@ def align_citation_to_board(cite_sh, board_left, board_width, *, right_pad=42.0,
 
 
 def place_frame_citation(cite_sh, frame_l, frame_t, frame_w, frame_h, *, right_pad=42.0, body_sh=None, border_inset=16.0, bottom_pad_override=None):
-    """Align citation horizontally to body right ink edge and vertically so bottom breathing space matches right inner space."""
-    align_citation_to_board(cite_sh, frame_l, frame_w, right_pad=right_pad, body_sh=body_sh)
-    cite_ink_r = _visual_ink_right(cite_sh)
-    right_inner_gap = max(20.0, (frame_l + frame_w - border_inset) - cite_ink_r)
-    if bottom_pad_override is not None:
-        target_bot_gap = float(bottom_pad_override)
-    else:
-        target_bot_gap = max(32.0, min(44.0, right_inner_gap * 0.92))
+    """Anchor citation to fixed container inner right/bottom padding so flipping passages never jumps."""
+    align_citation_to_board(cite_sh, frame_l, frame_w, right_pad=right_pad, body_sh=None, lock_to_frame=True)
+    target_bot_gap = float(bottom_pad_override) if bottom_pad_override is not None else 34.0
     _, cite_ink_t, _, cite_ink_b = ink_box(cite_sh)
     desired_ink_b = (frame_t + frame_h - border_inset) - target_bot_gap
     shift_y = desired_ink_b - cite_ink_b
     if body_sh is not None:
         try:
             body_ink_b = ink_box(body_sh)[3]
-            min_ink_t = body_ink_b + 14.0
+            min_ink_t = body_ink_b + 10.0
             if cite_ink_t + shift_y < min_ink_t:
                 shift_y = min_ink_t - cite_ink_t
         except Exception:
@@ -1908,6 +3056,22 @@ def base_slide_source(level, spec):
     if stype == 'summary':
         return SHARED, 16
     raise ValueError(f'不支持的页型：{stype}')
+
+
+def _citation_marks_spec(spec, citation):
+    """Build marks_spec for highlighting the citation textbox when highlight_citation is set."""
+    hc = spec.get('highlight_citation')
+    if not hc or not citation:
+        return []
+    if isinstance(hc, bool):
+        return [citation]
+    if isinstance(hc, str):
+        return [hc.strip() or citation]
+    if isinstance(hc, dict):
+        item = dict(hc)
+        item.setdefault('text', citation)
+        return [item]
+    return []
 
 
 def resolve_reading_marks(level, spec):
@@ -1959,7 +3123,9 @@ def collect_slide_injections(plan, level):
             return
         items = spec_val if isinstance(spec_val, list) else [spec_val]
         for it in items:
-            style = 'l1_orange' if isinstance(it, str) else it.get('style', 'l1_orange')
+            style = 'l1_orange' if isinstance(it, str) else (it.get('style') or 'l1_orange')
+            if style in ('viewpoint_dashed', 'card_dashed'):
+                continue
             for sid in HIERARCHY_TAG.get(style, [8]):
                 _add(bucket, ('M', 9, sid))
 
@@ -1988,6 +3154,8 @@ def collect_slide_injections(plan, level):
             return
         raw_kind = b.get('kind', 'character')
         btype = BOARD_KIND_MAP.get(raw_kind, raw_kind)
+        if btype in ('badges', 'numbered_list'):
+            return
         if btype == 'character':
             _add(bucket, ('M', 3, 7))
         elif btype in ('definitions', 'blue_dashed'):
@@ -2020,15 +3188,15 @@ def collect_slide_injections(plan, level):
         elif btype == 'sequence_card':
             _add_seq_cards(bucket, b)
 
-    def _add_marks(bucket, marks_spec, has_frame_proto=False):
+    def _add_marks(bucket, marks_spec, has_frame_proto=False, default_color='orange'):
         if not marks_spec:
             return
         for m in marks_spec:
             if isinstance(m, str):
-                mode, color = 'brush', 'orange'
+                mode, color = 'brush', default_color
             else:
                 mode = m.get('mode', 'brush')
-                color = m.get('color', 'orange')
+                color = m.get('color') or default_color
             if mode == 'frame':
                 if not has_frame_proto:
                     _add(bucket, ('M', 6, 16))
@@ -2041,10 +3209,12 @@ def collect_slide_injections(plan, level):
         bucket = []
         if stype == 'fulltext':
             ft_norm = normalize('\r'.join(spec.get('paragraphs') or [])).strip()
+            _add_marks(bucket, _citation_marks_spec(spec, spec.get('citation') or plan.get('book_citation', '') or '出处'), has_frame_proto=False)
             _add_title_note(bucket, spec.get('title_note'))
         elif stype == 'reading':
             marks_spec = resolve_reading_marks(level, spec)
             _add_marks(bucket, marks_spec, has_frame_proto=(level in READING_FRAME_ID))
+            _add_marks(bucket, _citation_marks_spec(spec, spec.get('citation') or plan.get('book_citation', '') or '出处'), has_frame_proto=False)
             _add_title_note(bucket, spec.get('title_note'))
             if spec.get('focus_note'):
                 _add(bucket, ('M', 5, 10))
@@ -2054,7 +3224,7 @@ def collect_slide_injections(plan, level):
             _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
         elif stype == 'study_split':
             marks_spec = spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else [])
-            _add_marks(bucket, marks_spec, has_frame_proto=False)
+            _add_marks(bucket, marks_spec, has_frame_proto=False, default_color=spec.get('color') or 'orange')
             if spec.get('syntax'):
                 _add_syntax(bucket)
             else:
@@ -2078,7 +3248,7 @@ def collect_slide_injections(plan, level):
             _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
         elif stype == 'study_wide':
             marks_spec = spec.get('marks') or ([spec['highlight']] if spec.get('highlight') else [])
-            _add_marks(bucket, marks_spec, has_frame_proto=False)
+            _add_marks(bucket, marks_spec, has_frame_proto=False, default_color=spec.get('color') or 'orange')
             if spec.get('translation'):
                 _add(bucket, ('M', 8, 8))
             _add_title_note(bucket, spec.get('title_note'))
@@ -2090,7 +3260,7 @@ def collect_slide_injections(plan, level):
             _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
         elif stype == 'prompt':
             kind = spec.get('prompt_kind', 'think')
-            _add(bucket, ('M', 4, 15) if kind != 'reading_task' else ('M', 4, 14))
+            _add(bucket, ('M', 4, 15) if kind in ('bar', 'question_bar') else ('M', 4, 14))
             if spec.get('answer'):
                 _add(bucket, ('M', 3, 16))
             _add_callouts(bucket, spec.get('callout'))
@@ -2102,15 +3272,16 @@ def collect_slide_injections(plan, level):
                 or (ft_norm and normalize(app_full).strip() == ft_norm and not spec.get('require_green_frame'))
                 or '通读' in str(spec.get('section', '') or '')
             )
-            if app_fulltext:
-                _add(bucket, ('L1', 2, 6))
-            _add_marks(bucket, spec.get('marks', []), has_frame_proto=False)
+            _add_marks(bucket, spec.get('marks', []), has_frame_proto=False, default_color=spec.get('color') or 'blue')
             if spec.get('translation'):
                 _add(bucket, ('M', 8, 8))
             _add_title_note(bucket, spec.get('title_note'))
             if spec.get('focus_note'):
                 _add(bucket, ('M', 5, 10))
-            _add_theme_tags(bucket, spec.get('theme_tag'))
+            tt_spec = spec.get('theme_tag')
+            if app_fulltext and isinstance(tt_spec, str):
+                tt_spec = {'text': tt_spec, 'style': 'viewpoint_dashed'}
+            _add_theme_tags(bucket, tt_spec)
             _add_seq_cards(bucket, spec.get('sequence_cards'))
             _add_board(bucket, spec.get('board'))
             _add_callouts(bucket, spec.get('callouts') or spec.get('callout'))
@@ -2130,8 +3301,271 @@ def collect_slide_injections(plan, level):
     return result
 
 
+def compute_study_base_size(slides):
+    """Compute a unified lesson-wide base font size for study_split / study_wide slides
+    so adjacent slides of similar layout don't jump up and down in font size."""
+    split_lens = [len(s.get('original', '')) for s in slides if s.get('type') == 'study_split' and s.get('original')]
+    wide_lens = [len(s.get('original', '')) for s in slides if s.get('type') == 'study_wide' and s.get('original')]
+    if split_lens:
+        anchor = max(split_lens)
+    elif wide_lens:
+        anchor = max(wide_lens)
+    else:
+        return None
+    if anchor <= 38:
+        return 28.0
+    if anchor <= 65:
+        return 26.0
+    if anchor <= 75:
+        return 23.0
+    if anchor <= 105:
+        return 20.0
+    return 18.5
+
+
+def _def_norm_texts(spec):
+    """Build normalized right-column definition lines + inline category map for a study_split spec."""
+    raw_defs = spec.get('definitions', [])
+    category = spec.get('category')
+    defs_texts = []
+    line_cats = {}
+    for i_d, item in enumerate(raw_defs):
+        if isinstance(item, dict):
+            t = item['text']
+            if item.get('pinyin'):
+                t = _inject_inline_pinyin(t, item['pinyin'])
+            if item.get('category'):
+                line_cats[i_d] = item['category']
+        else:
+            t = item
+        t = normalize_pinyin_parens(t)
+        defs_texts.append(t if t.rstrip('”’」』）').endswith(('。', '？', '！')) else t + '。')
+    if category and not line_cats and defs_texts:
+        line_cats[len(defs_texts) - 1] = category
+    if spec.get('pinyin') and defs_texts:
+        target_idx = max(0, min(len(defs_texts) - 1, spec.get('pinyin_line', len(defs_texts) - 1)))
+        defs_texts[target_idx] = _inject_inline_pinyin(defs_texts[target_idx], spec['pinyin'])
+    return defs_texts, line_cats
+
+
+def resolve_continuity_groups(slides_spec):
+    """Pure-Python pre-pass assigning deterministic continuity groups across progressive slides.
+
+    Returns dict with keys:
+      - split_def_group_by_idx: {slide_idx_0based: gid}
+      - split_def_final: {gid: spec_of_fullest_slide}
+      - board_group_by_idx: {slide_idx_0based: gid}
+      - board_group_state: {gid: merged_final_state_dict}
+      - table_group_by_idx: {slide_idx_0based: gid}
+      - table_group_state: {gid: merged_final_table_dict}
+      - theme_tag_max_len: {(section, style): int_max_len}
+    """
+    split_def_group_by_idx = {}
+    split_def_members = {}
+    board_group_by_idx = {}
+    board_group_members = {}
+    table_group_by_idx = {}
+    table_group_members = {}
+    theme_tag_max_len = {}
+
+    def _is_def_prefix(prev_defs, cur_defs):
+        if not prev_defs or len(cur_defs) < len(prev_defs):
+            return False
+        for a, b in zip(prev_defs, cur_defs):
+            ta = a['text'] if isinstance(a, dict) else str(a)
+            tb = b['text'] if isinstance(b, dict) else str(b)
+            if ta != tb:
+                return False
+        return True
+
+    auto_split_id = 0
+    prev_split_idx = None
+    prev_split_orig = None
+    prev_split_defs = None
+    prev_split_gid = None
+
+    auto_board_id = 0
+    prev_board_key = None
+    prev_board_gid = None
+
+    auto_table_id = 0
+    prev_table_key = None
+    prev_table_rows = None
+    prev_table_gid = None
+
+    ft_norm = ''
+    for idx, spec in enumerate(slides_spec):
+        stype = spec.get('type')
+        if stype == 'fulltext':
+            ft_norm = normalize('\r'.join(spec.get('paragraphs') or [])).strip()
+
+        # Track section-wide theme_tag max length per (section, style)
+        tt = spec.get('theme_tag')
+        if tt and not isinstance(tt, list):
+            sec_nm = str(spec.get('section') or '').strip()
+            app_ft = (stype == 'appreciation') and bool(
+                spec.get('no_frame') or spec.get('reuse_fulltext')
+                or (ft_norm and normalize('\r'.join(spec.get('paragraphs') or [])).strip() == ft_norm and not spec.get('require_green_frame'))
+            )
+            default_st = 'viewpoint_dashed' if app_ft else 'l1_orange'
+            if isinstance(tt, str):
+                t_text, t_style = tt, default_st
+            else:
+                t_text, t_style = tt.get('text', ''), tt.get('style') or default_st
+            if t_text:
+                tk = (sec_nm, t_style)
+                theme_tag_max_len[tk] = max(theme_tag_max_len.get(tk, 0), len(t_text))
+
+        # 1. study_split right-column definition groups
+        if stype == 'study_split' and not spec.get('syntax'):
+            defs = spec.get('definitions') or []
+            if defs:
+                explicit_gid = spec.get('board_group_id')
+                orig = spec.get('original', '')
+                if explicit_gid:
+                    gid = str(explicit_gid)
+                elif (prev_split_idx == idx - 1 and orig == prev_split_orig and _is_def_prefix(prev_split_defs, defs)):
+                    gid = prev_split_gid
+                else:
+                    auto_split_id += 1
+                    gid = f'auto_split#{auto_split_id}'
+                split_def_group_by_idx[idx] = gid
+                split_def_members.setdefault(gid, []).append(spec)
+                prev_split_idx, prev_split_orig, prev_split_defs, prev_split_gid = idx, orig, defs, gid
+            else:
+                prev_split_idx = None
+        else:
+            prev_split_idx = None
+
+        # 2. progressive board groups (board / appreciation / study_wide)
+        b = spec.get('board')
+        if isinstance(b, dict):
+            raw_kind = b.get('kind', 'character')
+            btype = BOARD_KIND_MAP.get(raw_kind, raw_kind)
+            slots_tup = tuple(_slot_key(x) for x in (b.get('slots') or []))
+            if btype in ('badges', 'numbered_list') and slots_tup:
+                ident = (stype, btype, slots_tup)
+            else:
+                ident = (stype, btype, str(b.get('name') or b.get('title') or ''), slots_tup)
+            explicit_gid = spec.get('board_group_id')
+            if explicit_gid:
+                gid = str(explicit_gid)
+            elif prev_board_key == ident:
+                gid = prev_board_gid
+            else:
+                auto_board_id += 1
+                gid = f'auto_board#{auto_board_id}'
+            board_group_by_idx[idx] = gid
+            board_group_members.setdefault(gid, []).append((spec, btype, b))
+            prev_board_key, prev_board_gid = ident, gid
+        else:
+            prev_board_key = None
+
+        # 3. progressive table groups
+        if stype == 'table':
+            t_spec = spec.get('table') or spec
+            hdrs = tuple(str(x) for x in (t_spec.get('headers') or []))
+            rows = t_spec.get('rows') or []
+            explicit_gid = spec.get('board_group_id')
+            is_prefix_chain = (
+                prev_table_key == hdrs
+                and prev_table_rows is not None
+                and len(rows) >= len(prev_table_rows)
+                and rows[:len(prev_table_rows)] == prev_table_rows
+            )
+            if explicit_gid:
+                gid = str(explicit_gid)
+            elif is_prefix_chain:
+                gid = prev_table_gid
+            else:
+                auto_table_id += 1
+                gid = f'auto_table#{auto_table_id}'
+            table_group_by_idx[idx] = gid
+            table_group_members.setdefault(gid, []).append((spec, t_spec))
+            prev_table_key, prev_table_rows, prev_table_gid = hdrs, list(rows), gid
+        else:
+            prev_table_key, prev_table_rows = None, None
+
+    split_def_final = {}
+    for gid, members in split_def_members.items():
+        split_def_final[gid] = max(members, key=lambda sp: len(sp.get('definitions') or []))
+
+    board_group_state = {}
+    for gid, members in board_group_members.items():
+        _, btype, _ = members[0]
+        if btype == 'character':
+            all_slots = max((list(mb.get('slots') or mb.get('items') or []) for _, _, mb in members), key=len, default=[])
+            has_footer = any(bool(mb.get('footer')) for _, _, mb in members)
+            has_group_boxes = any(bool(mb.get('group_boxes')) for _, _, mb in members)
+            rows_layout = next((list(mb['rows_layout']) for _, _, mb in members if isinstance(mb.get('rows_layout'), list)), None)
+            board_group_state[gid] = {
+                'btype': btype,
+                'slots': [str(x).strip() for x in all_slots if str(x).strip()],
+                'has_footer': has_footer,
+                'has_group_boxes': has_group_boxes,
+                'rows_layout': rows_layout,
+            }
+        elif btype == 'badges':
+            all_slots = max((list(mb.get('slots') or mb.get('items') or []) for _, _, mb in members), key=len, default=[])
+            board_group_state[gid] = {
+                'btype': btype,
+                'slots': [str(x).strip() for x in all_slots if str(x).strip()],
+                'has_title': any(bool(mb.get('title')) for _, _, mb in members),
+                'has_footer': any(bool(mb.get('footer')) for _, _, mb in members),
+            }
+        elif btype == 'numbered_list':
+            all_slots = max((list(mb.get('slots') or mb.get('items') or []) for _, _, mb in members), key=len, default=[])
+            board_group_state[gid] = {
+                'btype': btype,
+                'slots': list(all_slots),
+                'has_title': any(bool(mb.get('title')) for _, _, mb in members),
+                'has_footer': any(bool(mb.get('footer')) for _, _, mb in members),
+            }
+        elif btype in ('blue_dashed', 'definitions', 'idiom', 'pin_moral', 'focus_note'):
+            def _b_weight(mb):
+                parts = [str(mb.get('title', '')), str(mb.get('text', ''))]
+                parts.extend(str(x) for x in (mb.get('items') or []))
+                return sum(len(p) for p in parts)
+            fullest_sp, _, fullest_mb = max(members, key=lambda item: _b_weight(item[2]))
+            board_group_state[gid] = {
+                'btype': btype,
+                'fullest_spec': fullest_sp,
+                'fullest_board': fullest_mb,
+                'is_bottom': any(sp.get('type') != 'board' for sp, _, _ in members),
+            }
+
+    table_group_state = {}
+    for gid, members in table_group_members.items():
+        fullest_sp, fullest_tbl = max(members, key=lambda item: len(item[1].get('rows') or []))
+        headers = fullest_tbl.get('headers') or []
+        all_rows = ([headers] if headers else []) + (fullest_tbl.get('rows') or [])
+        has_bottom = any(bool(sp.get('board')) for sp, _ in members)
+        has_tag = any(bool(sp.get('theme_tag')) for sp, _ in members)
+        tw = 684.0
+        col_weights, cell_sz, hdr_h, row_h, top_y, final_tbl_h = _compute_table_layout(
+            all_rows, bool(headers), tw, has_bottom=has_bottom, has_tag=has_tag
+        )
+        table_group_state[gid] = {
+            'col_weights': col_weights,
+            'cell_sz': cell_sz,
+            'hdr_h': hdr_h,
+            'row_h': row_h,
+            'box': (134.0, top_y, tw, final_tbl_h),
+        }
+
+    return {
+        'split_def_group_by_idx': split_def_group_by_idx,
+        'split_def_final': split_def_final,
+        'board_group_by_idx': board_group_by_idx,
+        'board_group_state': board_group_state,
+        'table_group_by_idx': table_group_by_idx,
+        'table_group_state': table_group_state,
+        'theme_tag_max_len': theme_tag_max_len,
+    }
+
+
 class LessonRenderer:
-    def __init__(self, app, level, meta, *, can_park=False, shared_deck=None, layout_overrides=None):
+    def __init__(self, app, level, meta, *, can_park=False, shared_deck=None, layout_overrides=None, study_base_size=None):
         require(level in LEVEL_MASTERS, f'不支持的级别：{level}（应为 L1/L2/L3）')
         self.app = app
         self.level = level
@@ -2140,12 +3574,22 @@ class LessonRenderer:
         self.can_park = can_park
         self.shared_deck = shared_deck
         self.layout_overrides = validate_layout_overrides(layout_overrides)
+        self.study_base_size = float(study_base_size) if study_base_size else None
         self._tpl_cache = {}        # (resolved_source, page) -> parked template slide
         self._parked_count = 0
         self._pre_slide = None      # Active pre-scaffolded slide during Stage 3
         self.fulltext_slide = None  # Cached unmarked fulltext slide for reading reuse
         self.reading_cache = {}     # Cached multi-page reading slides by page_key
         self.state_map = []
+        self._cur_slide_idx = -1
+        self._continuity_groups = {}
+        self._split_frame_lock = None
+        self._wide_frame_locks = {}
+        self._app_frame_locks = {}
+        self._split_def_locks = {}
+        self._board_group_locks = {}
+        self._table_group_locks = {}
+        self._theme_tag_max_len = {}
 
     def _ovr(self, family, key, default=None):
         fam = self.layout_overrides.get(family, {})
@@ -2165,6 +3609,15 @@ class LessonRenderer:
         if not delta:
             return cands
         return tuple(max(13.0, min(36.0, round(float(c) + delta, 1))) for c in cands)
+
+    def _cap_study_cands(self, family, cands):
+        """Anchor study_split / study_wide candidates to lesson-wide study_base_size."""
+        if self.study_base_size is not None and cands and cands[0] >= self.study_base_size:
+            capped = [c for c in cands if c <= self.study_base_size]
+            if not capped or capped[0] < self.study_base_size:
+                capped = [self.study_base_size] + capped
+            cands = tuple(capped)
+        return self._shift_sz_cands(family, cands)
 
     def _shift_line_fn(self, family, fn):
         delta = self._ovr(family, 'line_spacing_delta', 0.0)
@@ -2197,13 +3650,334 @@ class LessonRenderer:
             if idx % 5 == 0 or idx == len(slides_spec):
                 progress(f'Stage 1/3 底页 {idx}/{len(slides_spec)}')
 
+    def _prepare_continuity_locks(self, deck, slides_spec):
+        """Two-Pass pre-measurement: lock frames, citations, definition font sizes, and progressive board/table
+        slots across the entire lesson before Stage 3 lays out individual slides.
+        """
+        groups = resolve_continuity_groups(slides_spec)
+        self._continuity_groups = groups
+        self._theme_tag_max_len = groups['theme_tag_max_len']
+        self._table_group_locks = groups['table_group_state']
+        self._board_group_locks = {}
+        for gid, gstate in groups['board_group_state'].items():
+            if gstate['btype'] in ('character', 'badges', 'numbered_list'):
+                self._board_group_locks[gid] = gstate
+
+        pad_mode = self.meta.get('padding', 'normal')
+        ft_norm = next(
+            (normalize('\r'.join(sp.get('paragraphs') or [])).strip() for sp in slides_spec if sp.get('type') == 'fulltext'),
+            '',
+        )
+
+        # 1. Lock study_split left frame height, citation Y, body top, and per-group right definition font size
+        first_split_idx = next((i for i, sp in enumerate(slides_spec) if sp.get('type') == 'study_split'), None)
+        if first_split_idx is not None:
+            probe_s = deck.Slides.Item(first_split_idx + 1)
+            probe_orig = by_id(probe_s, 17)
+            frame_l, frame_t, frame_w, base_frame_h = 116.5, 87.8, 391.8, 364.4
+            seen_orig = set()
+            max_actual_h = 0.0
+            for sp in slides_spec:
+                if sp.get('type') != 'study_split':
+                    continue
+                ot = sp.get('original', '')
+                if not ot or ot in seen_orig:
+                    continue
+                seen_orig.add(ot)
+                n_orig = len(ot)
+                if n_orig <= 38:
+                    sz_cands = (30, 29, 28, 27, 26, 25, 24)
+                elif n_orig <= 65:
+                    sz_cands = (27, 26, 25, 24, 23, 22)
+                elif n_orig <= 75:
+                    sz_cands = (23, 22, 21, 20, 18.5)
+                elif n_orig <= 105:
+                    sz_cands = (20, 19, 18, 17, 15.5)
+                else:
+                    sz_cands = (18.5, 17.5, 16.5, 15, 14)
+                sz_cands = self._cap_study_cands('study_split', sz_cands)
+                _, _, _, ah = smart_left_layout(
+                    probe_orig, ot,
+                    frame_left=frame_l, frame_width=frame_w, frame_top=frame_t, frame_height=base_frame_h,
+                    top_reserve=36.0, bottom_reserve=96.0, min_side_pad=32.0,
+                    max_fill_ratio=0.81 if n_orig <= 75 else 0.83,
+                    sz_cands=sz_cands,
+                    line_ratio_fn=self._shift_line_fn('study_split', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
+                    width_deltas=(0.0, 8.0, -6.0, -12.0),
+                    padding=sp.get('padding') or pad_mode,
+                    lock_size=True,
+                    width_offset=float(self._ovr('study_split', 'body_width_delta', 0.0) or 0.0),
+                )
+                max_actual_h = max(max_actual_h, ah)
+            cite_bot_pad = self._ovr('study_split', 'cite_bottom_pad', None)
+            locked_fh = min(414.0, max(base_frame_h, max_actual_h + 136.0))
+            locked_cite_y = frame_t + locked_fh - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 76.0)
+            inner_top = frame_t + 24.0
+            avail_bot = locked_cite_y - 14.0
+            y_off = float(self._ovr('study_split', 'body_y_offset', 0.0) or 0.0)
+            ideal_top = frame_t + (locked_fh - max_actual_h) * 0.5 - 14.0 + y_off
+            if ideal_top >= inner_top + 6.0 and ideal_top + max_actual_h <= avail_bot:
+                locked_orig_top = ideal_top
+            else:
+                band_h = max(max_actual_h, avail_bot - inner_top)
+                locked_orig_top = max(inner_top + 4.0, min(avail_bot - max_actual_h, inner_top + max(6.0, (band_h - max_actual_h) * 0.5) + y_off))
+            self._split_frame_lock = {
+                'frame_h': locked_fh,
+                'cite_y': locked_cite_y,
+                'orig_top': locked_orig_top,
+            }
+
+            # Right-column definition font-size & line-multiple locks per group
+            probe_defs = by_id(probe_s, 21)
+            set_geometry(probe_defs, 538, 212, 298, 196)
+            for gid, final_sp in groups['split_def_final'].items():
+                defs_texts, line_cats = _def_norm_texts(final_sp)
+                chosen_dsz = 17.0
+                for dsz in (24, 22, 20, 18.5, 17):
+                    set_text_box(
+                        probe_defs, '\r'.join(defs_texts),
+                        font=DEFINITION_FACE, size=dsz,
+                        line_multiple=1.35 if dsz >= 19 else 1.28,
+                        align=1, anchor=1, after=4 if len(defs_texts) > 1 else 0,
+                    )
+                    if not defs_texts:
+                        chosen_dsz = dsz
+                        break
+                    if ink_height(probe_defs) > 190:
+                        continue
+                    if line_cats and dsz > 20.0:
+                        can_inline = all(
+                            not (0 <= idx_l < len(defs_texts)) or (len(defs_texts[idx_l]) * dsz + 94.0 <= 308.0)
+                            for idx_l in line_cats
+                        )
+                        if not can_inline:
+                            continue
+                    chosen_dsz = dsz
+                    break
+                self._split_def_locks[gid] = {
+                    'dsz': chosen_dsz,
+                    'line_multiple': 1.35 if chosen_dsz >= 19 else 1.28,
+                    'after': 4 if len(defs_texts) > 1 else 0,
+                    'final_bottom_y': ink_box(probe_defs)[3] if defs_texts else 212.0,
+                }
+
+        # 2. Lock study_wide frames separately for no_bottom and with_bottom sub-families
+        first_wide_idx = next((i for i, sp in enumerate(slides_spec) if sp.get('type') == 'study_wide'), None)
+        if first_wide_idx is not None:
+            probe_w = deck.Slides.Item(first_wide_idx + 1)
+            probe_w_orig = by_id(probe_w, 7)
+            for has_bot in (False, True):
+                sub_slides = [sp for sp in slides_spec if sp.get('type') == 'study_wide' and _detect_bottom_board(sp)[0] == has_bot]
+                if not sub_slides:
+                    continue
+                max_frame_h = 268.0 if has_bot else 356.0
+                max_bot_h = max((_detect_bottom_board(sp)[2] for sp in sub_slides), default=0.0) if has_bot else 0.0
+                show_cite = (not has_bot) and any(sp.get('show_citation', True) for sp in sub_slides)
+                seen_orig = set()
+                max_ah = 0.0
+                for sp in sub_slides:
+                    ot = sp.get('original', '')
+                    if not ot or ot in seen_orig:
+                        continue
+                    seen_orig.add(ot)
+                    n_orig = len(ot)
+                    wide_cands = (32, 30, 29, 28, 26, 25) if n_orig <= 50 else ((26, 25, 24, 22, 20) if n_orig <= 95 else (22, 21, 20, 18.5, 17))
+                    wide_cands = self._cap_study_cands('study_wide', wide_cands)
+                    _, _, _, ah = smart_left_layout(
+                        probe_w_orig, ot,
+                        frame_left=104.7, frame_width=754.4, frame_top=116.2, frame_height=max_frame_h,
+                        top_reserve=34.0 if has_bot else 42.0,
+                        bottom_reserve=34.0 if has_bot else (102.0 if show_cite else 44.0),
+                        min_side_pad=60.0,
+                        max_fill_ratio=0.83 if n_orig <= 110 else 0.85,
+                        sz_cands=wide_cands,
+                        line_ratio_fn=self._shift_line_fn('study_wide', lambda x: 1.40 if x >= 25 else (1.35 if x >= 22 else 1.28)),
+                        width_deltas=(0.0, 10.0, -8.0, -16.0),
+                        padding=sp.get('padding') or pad_mode,
+                        lock_size=True,
+                        width_offset=float(self._ovr('study_wide', 'body_width_delta', 0.0) or 0.0),
+                    )
+                    max_ah = max(max_ah, ah)
+                cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
+                block_h = max_ah + cite_gap + cite_h
+                raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bot else max(260.0, min(max_frame_h, block_h + 118.0))
+                bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, max_bot_h)
+                cite_bot_pad = self._ovr('study_wide', 'cite_bottom_pad', None)
+                cy = (bt + bh - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 74.0)) if show_cite else (bt + bh - 22.0)
+                inner_top = bt + 22.0
+                avail_bot = (cy - 14.0) if show_cite else (bt + bh - 22.0)
+                y_off = float(self._ovr('study_wide', 'body_y_offset', 0.0) or 0.0)
+                ideal_top = bt + (bh - max_ah) * 0.5 - (12.0 if show_cite else 0.0) + y_off
+                if ideal_top >= inner_top + 6.0 and ideal_top + max_ah <= avail_bot:
+                    orig_top = ideal_top
+                else:
+                    band_h = max(max_ah, avail_bot - inner_top)
+                    orig_top = max(inner_top + 4.0, min(avail_bot - max_ah, inner_top + max(6.0, (band_h - max_ah) * 0.5) + y_off))
+                self._wide_frame_locks[has_bot] = {
+                    'bh': bh, 'bt': bt, 'board_y': board_y, 'cite_y': cy, 'orig_top': orig_top,
+                }
+
+        # 3. Lock progressive text-board font size & alignment per group (blue_dashed/idiom/pin_moral/focus_note)
+        probe_tb_slide = deck.Slides.Item(1)
+        tmp_tb = probe_tb_slide.Shapes.AddTextbox(1, 136.0, 174.0, 648.0, 180.0)
+        try:
+            for gid, gstate in groups['board_group_state'].items():
+                bt_kind = gstate['btype']
+                if bt_kind not in ('blue_dashed', 'definitions', 'idiom', 'pin_moral', 'focus_note'):
+                    continue
+                fb = gstate['fullest_board']
+                is_bot = gstate['is_bottom']
+                if bt_kind in ('blue_dashed', 'definitions'):
+                    nw, nh = (744.0, 118.0) if is_bot else (688.0, 196.0)
+                    if fb.get('items'):
+                        norm_items = [d if d.rstrip('”’」』）').endswith(('。', '？', '！')) else d + '。' for d in fb['items']]
+                        bstr = '\r'.join(norm_items)
+                        ind = 0
+                    else:
+                        bstr = fb.get('text', '')
+                        ind = 42 if len(bstr) > 24 else 0
+                    set_geometry(tmp_tb, 108.0, 174.0, nw, nh)
+                    chosen_sz = 14.0
+                    for dsz in (22, 20, 18.5, 17, 15.5, 14):
+                        set_text_box(tmp_tb, bstr, font=DEFINITION_FACE, size=dsz, line=round(dsz * 1.42, 1), align=1, indent=ind, anchor=3)
+                        tmp_tb.TextFrame2.MarginLeft = tmp_tb.TextFrame2.MarginRight = 20
+                        tmp_tb.TextFrame2.MarginTop = tmp_tb.TextFrame2.MarginBottom = 10
+                        chosen_sz = dsz
+                        if not bstr or ink_height(tmp_tb) <= nh - 16:
+                            break
+                    is_single = bool(bstr and not fb.get('items') and '\r' not in normalize(bstr) and len(native_lines(tmp_tb)) <= 1)
+                    self._board_group_locks[gid] = {'font_size': chosen_sz, 'align': 2 if is_single else 1, 'indent': 0 if is_single else ind}
+                elif bt_kind == 'idiom':
+                    bw, bh = (728.0, 122.0) if is_bot else (720.0, 206.0)
+                    lines = ([fb['title']] if fb.get('title') else []) + (list(fb['items']) if fb.get('items') else ([fb['text']] if fb.get('text') else []))
+                    bstr = '\r'.join(lines)
+                    set_geometry(tmp_tb, 120.0, 172.0, bw - 56.0, bh - 28.0)
+                    chosen_sz = 18.0
+                    for isz in (24, 22, 20, 18):
+                        set_text_box(tmp_tb, bstr, font=DEFINITION_FACE, size=isz, line=round(isz * 1.45, 1), align=1, indent=0, anchor=3)
+                        chosen_sz = isz
+                        if ink_height(tmp_tb) <= bh - 24:
+                            break
+                    is_single = bool(bstr and not fb.get('title') and not fb.get('items') and '\r' not in normalize(bstr) and len(native_lines(tmp_tb)) <= 1)
+                    self._board_group_locks[gid] = {'font_size': chosen_sz, 'align': 2 if is_single else 1}
+                elif bt_kind == 'pin_moral':
+                    pin_bot = is_bot or fb.get('pos') == 'bottom'
+                    pw, ph = (648.0, 154.0) if pin_bot else (648.0, 198.0)
+                    inner_w, inner_h = (pw - 70.0, ph - 36.0) if pin_bot else (pw - 74.0, ph - 50.0)
+                    cands = (20, 18.5, 17, 15.5) if pin_bot else (23, 22, 20, 18.5, 17)
+                    lbl = fb.get('label', '道理：')
+                    btxt = fb.get('text', '')
+                    full_pin = f'{lbl}\r{btxt}' if lbl else btxt
+                    set_geometry(tmp_tb, 156.0, 176.0, inner_w, inner_h)
+                    chosen_sz = cands[-1]
+                    for psz in cands:
+                        set_text_box(tmp_tb, full_pin, font=BODY, size=psz, line=round(psz * 1.40, 1), align=1, indent=psz * 2, anchor=1)
+                        if lbl:
+                            tmp_tb.TextFrame2.TextRange.Paragraphs.Item(1).ParagraphFormat.FirstLineIndent = 0
+                        chosen_sz = psz
+                        if ink_height(tmp_tb) <= inner_h:
+                            break
+                    self._board_group_locks[gid] = {'font_size': chosen_sz, 'align': 1}
+                elif bt_kind == 'focus_note':
+                    bw, bh = (688.0, 86.0) if is_bot else (648.0, 102.0)
+                    btxt = fb.get('text', '')
+                    norm_b = normalize(btxt)
+                    placed_single = False
+                    chosen_sz = 17.0
+                    if norm_b and '\r' not in norm_b:
+                        set_geometry(tmp_tb, 156.0, 212.0, bw - 112.0, bh - 24.0)
+                        for fsz in (22, 20, 18.5):
+                            set_text_box(tmp_tb, btxt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1), align=2, indent=0, anchor=3)
+                            if len(native_lines(tmp_tb)) <= 1 and ink_height(tmp_tb) <= bh - 24.0:
+                                chosen_sz = fsz
+                                placed_single = True
+                                break
+                    if not placed_single:
+                        set_geometry(tmp_tb, 156.0, 212.0, bw - 96.0, bh - 24.0)
+                        for fsz in (22, 20, 18.5, 17):
+                            set_text_box(tmp_tb, btxt, font=DEFINITION_FACE, size=fsz, line=round(fsz * 1.40, 1), align=1, indent=0, anchor=3)
+                            chosen_sz = fsz
+                            if ink_height(tmp_tb) <= bh - 24.0:
+                                break
+                        if norm_b and '\r' not in norm_b and len(native_lines(tmp_tb)) <= 1:
+                            placed_single = True
+                    self._board_group_locks[gid] = {'font_size': chosen_sz, 'align': 2 if placed_single else 1}
+        finally:
+            tmp_tb.Delete()
+
+        # 4. Lock framed appreciation slides (skip unframed / fulltext-reused ones)
+        framed_app_indices = []
+        for idx, sp in enumerate(slides_spec):
+            if sp.get('type') != 'appreciation':
+                continue
+            full_s = normalize('\r'.join(sp.get('paragraphs') or [])).strip()
+            is_ft = bool(sp.get('no_frame') or sp.get('reuse_fulltext') or (ft_norm and full_s == ft_norm and not sp.get('require_green_frame')))
+            if not is_ft:
+                framed_app_indices.append(idx)
+        if framed_app_indices:
+            probe_a = deck.Slides.Item(framed_app_indices[0] + 1)
+            probe_a_body = by_id(probe_a, 18)
+            for has_bot in (False, True):
+                sub_items = [slides_spec[i] for i in framed_app_indices if _detect_bottom_board(slides_spec[i])[0] == has_bot]
+                if not sub_items:
+                    continue
+                is_long_any = any((len('\r'.join(sp['paragraphs'])) > 110 or len(sp['paragraphs']) >= 4) for sp in sub_items)
+                show_title_any = any(bool(sp.get('show_title', False)) for sp in sub_items)
+                show_cite_any = (not has_bot) and any(sp.get('show_citation', True) for sp in sub_items)
+                max_bot_h = max((_detect_bottom_board(sp)[2] for sp in sub_items), default=0.0) if has_bot else 0.0
+                frame_l, frame_w = (96.0, 768.0) if is_long_any else (104.7, 754.4)
+                max_frame_h = 268.0 if has_bot else (386.0 if is_long_any else 352.0)
+                base_top = 84.0 if has_bot else (88.0 if is_long_any else 112.0)
+                top_res = 34.0 if has_bot else (68.0 if show_title_any else 44.0)
+                bot_res = 34.0 if has_bot else (94.0 if show_cite_any else 44.0)
+                max_ah = 0.0
+                seen_f = set()
+                for sp in sub_items:
+                    full = '\r'.join(sp['paragraphs'])
+                    if full in seen_f:
+                        continue
+                    seen_f.add(full)
+                    n_full = len(full)
+                    app_cands = (26, 25, 24, 22, 20) if n_full <= 55 else ((24, 23, 22, 20, 18.5, 17) if n_full <= 110 else (21, 20, 19, 18, 17, 16, 15, 14))
+                    app_cands = self._cap_study_cands('appreciation', app_cands)
+                    _, _, _, ah = smart_left_layout(
+                        probe_a_body, full,
+                        frame_left=frame_l, frame_width=frame_w, frame_top=base_top, frame_height=max_frame_h,
+                        top_reserve=top_res, bottom_reserve=bot_res,
+                        min_side_pad=54.0 if is_long_any else 60.0,
+                        max_fill_ratio=0.83 if n_full <= 110 else 0.85,
+                        sz_cands=app_cands,
+                        line_ratio_fn=self._shift_line_fn('appreciation', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
+                        width_deltas=(0.0, 10.0, -8.0, -16.0),
+                        padding=sp.get('padding') or pad_mode,
+                        lock_size=True,
+                        width_offset=float(self._ovr('appreciation', 'body_width_delta', 0.0) or 0.0),
+                    )
+                    max_ah = max(max_ah, ah)
+                cite_gap, cite_h = (16.0, 24.0) if show_cite_any else (0.0, 0.0)
+                title_block = 36.0 if show_title_any else 0.0
+                block_h = title_block + max_ah + cite_gap + cite_h
+                raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bot else max(248.0, min(max_frame_h, block_h + 110.0))
+                bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, max_bot_h)
+                app_cite_pad = self._ovr('appreciation', 'cite_bottom_pad', None)
+                app_y_off = float(self._ovr('appreciation', 'body_y_offset', 0.0) or 0.0)
+                white_h = bh - 32.0
+                block_top = bt + 16.0 + max(14.0, (white_h - block_h) * 0.42 + app_y_off)
+                cite_y = bt + bh - (float(app_cite_pad) + 42.0 if app_cite_pad is not None else 74.0)
+                self._app_frame_locks[has_bot] = {
+                    'frame_l': frame_l, 'frame_w': frame_w, 'bh': bh, 'bt': bt,
+                    'board_y': board_y, 'block_top': block_top, 'orig_top': block_top + title_block, 'cite_y': cite_y,
+                }
+
     def render_preinjected(self, deck, slides_spec):
         """Stage 3: lay out every pre-scaffolded & OOXML-injected slide with zero clipboard usage."""
+        self._prepare_continuity_locks(deck, slides_spec)
         for idx, spec in enumerate(slides_spec, 1):
             stype = spec['type']
             handler = getattr(self, f'build_{stype}', None)
             require(handler is not None, f'不支持的页型：{stype}')
             self._pre_slide = deck.Slides.Item(idx)
+            self._cur_slide_idx = idx - 1
             try:
                 slide = handler(deck, None, spec)
             finally:
@@ -2266,15 +4040,19 @@ class LessonRenderer:
         elif n_chars <= 160:
             bx, bw = 122.0, 716.0
         else:
-            bx, bw = 98.0, 764.0
+            bx, bw = 92.0, 776.0
+        ft_w_delta = float(self._ovr('fulltext', 'body_width_delta', 0.0) or 0.0)
+        if ft_w_delta:
+            bw = max(480.0, min(812.0, bw + ft_w_delta))
+            bx = (960.0 - bw) / 2.0
 
         # Frame usable vertical band [76, 482] (keeps title comfortably below scroll top bar when cloned to reading)
         frame_top, frame_bot = 76.0, 482.0
         frame_h = frame_bot - frame_top
-        max_body_h = (258.0 if author else 288.0) - (36.0 if citation else 0.0)
+        max_body_h = (274.0 if author else 300.0) - (34.0 if citation else 0.0)
         set_geometry(body_sh, bx, 148.0, bw, max_body_h)
         chosen_size, chosen_lr, chosen_after, h = 16.0, 1.30, 6.0, max_body_h
-        ft_cands = self._shift_sz_cands('fulltext', (30, 29, 28, 27, 26, 25, 24) if n_chars <= 55 else (28, 27, 26, 25, 24, 22, 20, 18.5, 17, 16))
+        ft_cands = self._shift_sz_cands('fulltext', (30, 29, 28, 27, 26, 25, 24) if n_chars <= 55 else (28, 27, 26, 25, 24, 23, 22, 20, 18.5, 17, 16))
         ft_lr_delta = float(self._ovr('fulltext', 'line_spacing_delta', 0.0) or 0.0)
         for size in ft_cands:
             base_after = 8.0 if (n_paras > 1 and size >= 20) else 5.0
@@ -2284,17 +4062,17 @@ class LessonRenderer:
                 chosen_size, chosen_lr, chosen_after = size, max(1.15, min(1.65, 1.30 + ft_lr_delta)), base_after
                 break
 
-        # When vertical space is generous, relax multiple line spacing flexibly around 1.35x (1.25~1.45)
+        # When vertical space is generous, relax multiple line spacing flexibly around 1.35~1.45x
         title_sz = max(21, min(30, round(chosen_size + 3)))
         author_sz = max(15.5, min(20, round(chosen_size * 0.78)))
         title_h = title_sz + 8.0
         author_h = (author_sz + 6.0) if author else 0.0
         gap_ta = 8.0 if author else 0.0
-        gap_ab = 22.0 if chosen_size >= 22 else 16.0
+        gap_ab = 20.0 if chosen_size >= 22 else 16.0
         cite_h = 28.0 if citation else 0.0
-        gap_bc = (22.0 if chosen_size >= 22 else 16.0) if citation else 0.0
+        gap_bc = (20.0 if chosen_size >= 22 else 16.0) if citation else 0.0
         non_body_h = title_h + gap_ta + author_h + gap_ab + gap_bc + cite_h
-        generous_body_cap = min(max_body_h + 24.0, frame_h - non_body_h - 44.0)
+        generous_body_cap = min(max_body_h + 32.0, frame_h - non_body_h - 28.0)
         for cand_lr, cand_after in ((1.45, 12.0), (1.40, 10.0), (1.35, 9.0), (1.30, 8.0), (1.25, chosen_after)):
             adj_lr = max(1.15, min(1.65, cand_lr + ft_lr_delta))
             use_after = cand_after if n_paras > 1 else chosen_after
@@ -2316,7 +4094,7 @@ class LessonRenderer:
         group_h = non_body_h + h
         slack = max(0.0, frame_h - group_h)
         ft_y_off = float(self._ovr('fulltext', 'body_y_offset', 0.0) or 0.0)
-        group_top = max(80.0, min(frame_bot - group_h, frame_top + slack * 0.46 + ft_y_off))
+        group_top = max(86.0, min(frame_bot - group_h, frame_top + slack * 0.46 + ft_y_off))
 
         set_geometry(title_sh, 180.0, group_top, 600.0, title_h)
         set_text_box(title_sh, title, font=BODY, size=title_sz, line=round(title_sz * 1.22, 1), align=2)
@@ -2339,24 +4117,26 @@ class LessonRenderer:
             set_geometry(c, 117.0, cite_y, 730.0, cite_h)
             set_text_box(c, citation, font=BODY, size=min(22, max(18, round(chosen_size * 0.78))), line=26, align=3, color=DARK)
             align_citation_to_board(c, 84.0, 792.0, right_pad=30.0)
+            cite_marks = _citation_marks_spec(spec, citation)
+            if cite_marks:
+                apply_marks(s, material, c, cite_marks, prefix='全文｜出处刷条｜', height_ratio=self._brush_ratio('fulltext'))
 
         if spec.get('title_note'):
             place_title_note(s, material, spec['title_note'])
+        _normalize_chrome(s, bg_name='全文｜方框背景', bamboo_name='全文｜竹叶')
 
-        self.fulltext_slide = s
+        if self.fulltext_slide is None or not spec.get('highlight_citation'):
+            self.fulltext_slide = s
         return s
 
     def build_reading(self, deck, material, spec):
         s = self._page_from(deck, self.master_path, 4)
         label_id = READING_LABEL_ID[self.level]
         frame_id = READING_FRAME_ID.get(self.level)
-        keep_ids(s, {9, 6, 13, label_id} | ({frame_id} if frame_id else set()))
+        keep_ids(s, {9, 13, label_id} | ({frame_id} if frame_id else set()))
         by_id(s, 9).Name = '通读｜卷轴背景'
-        bamboo = by_id(s, 6)
-        bamboo.Name = '全文｜竹叶'
         by_id(s, 13).Name = '通读｜环节横幅'
-        if bamboo.ZOrderPosition < by_id(s, 9).ZOrderPosition:
-            send_behind(s, by_id(s, 9), bamboo)
+        _normalize_chrome(s, bg_name='通读｜卷轴背景', banner_name='通读｜环节横幅')
         lab = by_id(s, label_id)
         lab.Name = '通读｜结构花字'
         frame_proto = by_id(s, frame_id) if frame_id else None
@@ -2461,17 +4241,28 @@ class LessonRenderer:
         marks_spec = resolve_reading_marks(self.level, spec)
         mark_prefix = '通读｜刷条｜' if self.level in ('L1', 'L2') else '通读｜结构框｜'
         rects = apply_marks(s, material, body_sh, marks_spec, prefix=mark_prefix, frame_proto=frame_proto, height_ratio=self._brush_ratio('reading'))
+        if spec.get('highlight_citation') and '全文｜出处' in cloned_names:
+            cite_sh_hl = s.Shapes.Item('全文｜出处')
+            cite_marks = _citation_marks_spec(spec, words(cite_sh_hl).strip())
+            if cite_marks:
+                apply_marks(s, material, cite_sh_hl, cite_marks, prefix='通读｜出处刷条｜', height_ratio=self._brush_ratio('reading'))
         if frame_proto is not None:
             frame_proto.Delete()
 
         label_text = spec.get('label')
-        if label_text and rects:
-            blocked = group_lines(char_boxes(body_sh)) + [ink_box(s.Shapes.Item('全文｜篇名'))]
+        reading_meta_obs = []
+        title_box = None
+        for meta_nm in ('全文｜篇名', '全文｜作者', '全文｜出处'):
             try:
-                blocked.append(ink_box(s.Shapes.Item('全文｜出处')))
+                mb = ink_box(s.Shapes.Item(meta_nm))
+                reading_meta_obs.append(mb)
+                if meta_nm == '全文｜篇名':
+                    title_box = mb
             except Exception:
                 pass
-            place_structure_label(lab, label_text, rects, blocked)
+        if label_text and rects:
+            blocked = group_lines(char_boxes(body_sh)) + reading_meta_obs
+            place_structure_label(lab, label_text, rects, blocked, fixed_slot=True, title_box=title_box)
         else:
             lab.Delete()
         if spec.get('title_note'):
@@ -2485,8 +4276,9 @@ class LessonRenderer:
         if spec.get('board'):
             place_board(s, material, spec['board'], layout='bottom', bottom_y=reading_board_y)
         if spec.get('callout') or spec.get('callouts'):
+            tag_obs = [(sh.Left, sh.Top, sh.Left + sh.Width, sh.Top + sh.Height) for sh in s.Shapes if sh.Name.startswith(('主题标签｜', '备注标签｜'))]
             place_callout(s, material, spec.get('callouts') or spec.get('callout'),
-                          anchor_rects=rects, blocked=group_lines(char_boxes(body_sh)), text_sh=body_sh)
+                          anchor_rects=rects, blocked=group_lines(char_boxes(body_sh)) + reading_meta_obs + tag_obs, text_sh=body_sh)
         return s
 
     def build_study_split(self, deck, material, spec):
@@ -2507,6 +4299,7 @@ class LessonRenderer:
 
         if spec.get('section'):
             set_group_text(s.Shapes.Item('研读｜标题'), spec['section'])
+        _normalize_chrome(s, bg_name='研读｜背景', banner_name='研读｜横幅', title_name='研读｜标题')
         hdr_sh = s.Shapes.Item('研读｜词义板头')
         if spec.get('header'):
             set_group_text(hdr_sh, spec['header'])
@@ -2548,7 +4341,7 @@ class LessonRenderer:
             sz_cands = (20, 19, 18, 17, 15.5)
         else:
             sz_cands = (18.5, 17.5, 16.5, 15, 14)
-        sz_cands = self._shift_sz_cands('study_split', sz_cands)
+        sz_cands = self._cap_study_cands('study_split', sz_cands)
         ox, ow, sz, actual_h = smart_left_layout(
             orig_sh, orig_text,
             frame_left=frame_l, frame_width=frame_w, frame_top=frame_t, frame_height=base_frame_h,
@@ -2556,26 +4349,34 @@ class LessonRenderer:
             max_fill_ratio=0.81 if n_orig <= 75 else 0.83,
             sz_cands=sz_cands,
             line_ratio_fn=self._shift_line_fn('study_split', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
-            width_deltas=(0.0, -6.0),
+            width_deltas=(0.0, 8.0, -6.0, -12.0),
             padding=pad_mode,
+            lock_size=True,
+            width_offset=float(self._ovr('study_split', 'body_width_delta', 0.0) or 0.0),
         )
-        # If a long passage needs more vertical room than the default master left frame, grow frame downward
-        needed_h = actual_h + 136.0
-        frame_h = min(414.0, max(base_frame_h, needed_h))
-        if frame_h > base_frame_h + 1.0:
-            set_geometry(left_board, frame_l, frame_t, frame_w, frame_h)
-        # Citation anchored cleanly inside bottom-right of left board with generous bottom breathing room
+        # Use Two-Pass locked frame height, citation Y, and body top baseline across all study_split slides
         cite_bot_pad = self._ovr('study_split', 'cite_bottom_pad', None)
-        cite_y = frame_t + frame_h - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 76.0)
-        inner_top = frame_t + 24.0
-        avail_bot = cite_y - 14.0
-        y_off = float(self._ovr('study_split', 'body_y_offset', 0.0) or 0.0)
-        ideal_top = frame_t + (frame_h - actual_h) * 0.5 - 14.0 + y_off
-        if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
-            orig_top = ideal_top
+        if self._split_frame_lock is not None:
+            frame_h = float(self._split_frame_lock['frame_h'])
+            cite_y = float(self._split_frame_lock['cite_y'])
+            orig_top = float(self._split_frame_lock['orig_top'])
+            # Safety guard if current text ever exceeds locked slot
+            if orig_top + actual_h > cite_y - 14.0:
+                orig_top = max(frame_t + 26.0, cite_y - 14.0 - actual_h)
         else:
-            body_band_h = max(actual_h, avail_bot - inner_top)
-            orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
+            needed_h = actual_h + 136.0
+            frame_h = min(414.0, max(base_frame_h, needed_h))
+            cite_y = frame_t + frame_h - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 76.0)
+            inner_top = frame_t + 24.0
+            avail_bot = cite_y - 14.0
+            y_off = float(self._ovr('study_split', 'body_y_offset', 0.0) or 0.0)
+            ideal_top = frame_t + (frame_h - actual_h) * 0.5 - 14.0 + y_off
+            if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
+                orig_top = ideal_top
+            else:
+                body_band_h = max(actual_h, avail_bot - inner_top)
+                orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
+        set_geometry(left_board, frame_l, frame_t, frame_w, frame_h)
         set_geometry(orig_sh, ox, orig_top, ow, actual_h + 8.0)
 
         # Citation aligned to body text's visual rightmost ink edge with equalized bottom inner padding
@@ -2595,33 +4396,33 @@ class LessonRenderer:
                 cap.Delete()
             place_syntax(s, material, spec['syntax'])
         else:
-            raw_defs = spec.get('definitions', [])
-            defs_texts = []
-            line_cats = {}
-            for i_d, item in enumerate(raw_defs):
-                if isinstance(item, dict):
-                    t = item['text']
-                    if item.get('pinyin'):
-                        t = _inject_inline_pinyin(t, item['pinyin'])
-                    if item.get('category'):
-                        line_cats[i_d] = item['category']
-                else:
-                    t = item
-                t = normalize_pinyin_parens(t)
-                defs_texts.append(t if t.rstrip('”’」』）').endswith(('。', '？', '！')) else t + '。')
-            if category and not line_cats and defs_texts:
-                line_cats[len(defs_texts) - 1] = category
-            # Inline parenthesized pinyin right after headword (e.g. 衣(yì)：穿。), replacing old floating ruby
-            if spec.get('pinyin') and defs_texts:
-                target_idx = spec.get('pinyin_line', len(defs_texts) - 1)
-                target_idx = max(0, min(len(defs_texts) - 1, target_idx))
-                defs_texts[target_idx] = _inject_inline_pinyin(defs_texts[target_idx], spec['pinyin'])
-
+            defs_texts, line_cats = _def_norm_texts(spec)
             defs_sh = s.Shapes.Item('研读｜释义')
             set_geometry(defs_sh, 538, 212, 298, 196)
-            for dsz in (24, 22, 20, 18.5, 17):
-                set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line_multiple=1.35 if dsz >= 19 else 1.28, align=1, anchor=1, after=4 if len(defs_texts) > 1 else 0)
-                if not defs_texts or (ink_height(defs_sh) <= 190):
+            split_gid = (self._continuity_groups.get('split_def_group_by_idx') or {}).get(self._cur_slide_idx)
+            def_lock = self._split_def_locks.get(split_gid) if split_gid else None
+            group_bot_y = def_lock['final_bottom_y'] if def_lock else None
+            if def_lock is not None:
+                set_text_box(
+                    defs_sh, '\r'.join(defs_texts),
+                    font=DEFINITION_FACE, size=def_lock['dsz'],
+                    line_multiple=def_lock['line_multiple'],
+                    align=1, anchor=1, after=def_lock['after'],
+                )
+            else:
+                for dsz in (24, 22, 20, 18.5, 17):
+                    set_text_box(defs_sh, '\r'.join(defs_texts), font=DEFINITION_FACE, size=dsz, line_multiple=1.35 if dsz >= 19 else 1.28, align=1, anchor=1, after=4 if len(defs_texts) > 1 else 0)
+                    if not defs_texts:
+                        break
+                    if ink_height(defs_sh) > 190:
+                        continue
+                    if line_cats and dsz > 20.0:
+                        can_inline = all(
+                            not (0 <= idx_l < len(defs_texts)) or (len(defs_texts[idx_l]) * dsz + 94.0 <= 308.0)
+                            for idx_l in line_cats
+                        )
+                        if not can_inline:
+                            continue
                     break
 
             # Place compact inline category capsules right next to their corresponding definition line
@@ -2635,7 +4436,7 @@ class LessonRenderer:
                             continue
                         new_cap = clone_preinjected(s, 'S', src_p, 3, fallback_deck=sd, fallback_paste=paste)
                         new_cap.Name = f'研读｜分类胶囊｜{idx_line + 1}'
-                        place_inline_capsule(s, new_cap, defs_sh, idx_line)
+                        place_inline_capsule(s, new_cap, defs_sh, idx_line, group_bottom_y=group_bot_y)
                 all_pre = all(
                     find_preinjected(s, 'S', CATEGORY_PAGE[c], 3) is not None
                     for c in line_cats.values() if c in CATEGORY_PAGE
@@ -2679,6 +4480,7 @@ class LessonRenderer:
         )
         if spec.get('section'):
             set_group_text(s.Shapes.Item('研读｜标题'), spec['section'])
+        _normalize_chrome(s, bg_name='研读｜背景', banner_name='研读｜横幅', title_name='研读｜标题')
 
         board = s.Shapes.Item('研读｜宽板')
         n_orig = len(orig_text)
@@ -2688,7 +4490,7 @@ class LessonRenderer:
         orig_sh = by_id(s, 7)
         orig_sh.Name = '研读｜原文'
         wide_cands = (32, 30, 29, 28, 26, 25) if n_orig <= 50 else ((26, 25, 24, 22, 20) if n_orig <= 95 else (22, 21, 20, 18.5, 17))
-        wide_cands = self._shift_sz_cands('study_wide', wide_cands)
+        wide_cands = self._cap_study_cands('study_wide', wide_cands)
         max_frame_h = 268.0 if has_bottom_board else 356.0
         set_geometry(board, 104.7, 116.2, 754.4, max_frame_h)
         tx, tw, sz, actual_h = smart_left_layout(
@@ -2700,27 +4502,38 @@ class LessonRenderer:
             max_fill_ratio=0.83 if n_orig <= 110 else 0.85,
             sz_cands=wide_cands,
             line_ratio_fn=self._shift_line_fn('study_wide', lambda x: 1.40 if x >= 25 else (1.35 if x >= 22 else 1.28)),
-            width_deltas=(0.0, -8.0, -16.0),
+            width_deltas=(0.0, 10.0, -8.0, -16.0),
             padding=pad_mode,
+            lock_size=True,
+            width_offset=float(self._ovr('study_wide', 'body_width_delta', 0.0) or 0.0),
         )
 
-        # Unified optical vertical centering inside scroll [66, 504]
-        cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
-        block_h = actual_h + cite_gap + cite_h
-        raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(260.0, min(max_frame_h, block_h + 118.0))
-        bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
-        set_geometry(board, 104.7, bt, 754.4, bh)
+        # Use Two-Pass locked wide frame geometry per (has_bottom_board) sub-family
         cite_bot_pad = self._ovr('study_wide', 'cite_bottom_pad', None)
-        cy = (bt + bh - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 74.0)) if show_cite else (bt + bh - 22.0)
-        inner_top = bt + 22.0
-        avail_bot = (cy - 14.0) if show_cite else (bt + bh - 22.0)
-        y_off = float(self._ovr('study_wide', 'body_y_offset', 0.0) or 0.0)
-        ideal_top = bt + (bh - actual_h) * 0.5 - (12.0 if show_cite else 0.0) + y_off
-        if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
-            orig_top = ideal_top
+        wlock = self._wide_frame_locks.get(has_bottom_board)
+        if wlock is not None:
+            bh, bt, board_y = float(wlock['bh']), float(wlock['bt']), wlock['board_y']
+            cy = float(wlock['cite_y'])
+            orig_top = float(wlock['orig_top'])
+            avail_bot = (cy - 14.0) if show_cite else (bt + bh - 22.0)
+            if orig_top + actual_h > avail_bot:
+                orig_top = max(bt + 22.0, avail_bot - actual_h)
         else:
-            body_band_h = max(actual_h, avail_bot - inner_top)
-            orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
+            cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
+            block_h = actual_h + cite_gap + cite_h
+            raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if has_bottom_board else max(260.0, min(max_frame_h, block_h + 118.0))
+            bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
+            cy = (bt + bh - (float(cite_bot_pad) + 42.0 if cite_bot_pad is not None else 74.0)) if show_cite else (bt + bh - 22.0)
+            inner_top = bt + 22.0
+            avail_bot = (cy - 14.0) if show_cite else (bt + bh - 22.0)
+            y_off = float(self._ovr('study_wide', 'body_y_offset', 0.0) or 0.0)
+            ideal_top = bt + (bh - actual_h) * 0.5 - (12.0 if show_cite else 0.0) + y_off
+            if ideal_top >= inner_top + 6.0 and ideal_top + actual_h <= avail_bot:
+                orig_top = ideal_top
+            else:
+                body_band_h = max(actual_h, avail_bot - inner_top)
+                orig_top = max(inner_top + 4.0, min(avail_bot - actual_h, inner_top + max(6.0, (body_band_h - actual_h) * 0.5) + y_off))
+        set_geometry(board, 104.7, bt, 754.4, bh)
         set_geometry(orig_sh, tx, orig_top, tw, actual_h + 8.0)
 
         cite_sh = None
@@ -2747,7 +4560,9 @@ class LessonRenderer:
         if spec.get('sequence_cards'):
             place_sequence_cards(s, material, spec['sequence_cards'], default_y=board_y if board_y is not None else 338.0)
         if spec.get('board'):
-            place_board(s, material, spec['board'], layout='bottom', bottom_y=board_y)
+            b_gid = (self._continuity_groups.get('board_group_by_idx') or {}).get(self._cur_slide_idx)
+            place_board(s, material, spec['board'], layout='bottom', bottom_y=board_y,
+                        group_lock=self._board_group_locks.get(b_gid))
         if spec.get('callout') or spec.get('callouts'):
             frame_obs = group_lines(char_boxes(orig_sh))
             if cite_sh is not None:
@@ -2764,9 +4579,10 @@ class LessonRenderer:
         keep_ids(s, {4, 5, 14})
         by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '交互｜背景', '交互｜横幅', '交互｜标题'
         set_group_text(s.Shapes.Item('交互｜标题'), spec.get('section', '语段研读'))
+        _normalize_chrome(s, bg_name='交互｜背景', banner_name='交互｜横幅', title_name='交互｜标题')
 
-        kind = spec.get('prompt_kind', 'think')  # unified rounded green bar (item03) for all questions; 'reading_task' -> item04
-        if kind != 'reading_task':
+        kind = spec.get('prompt_kind', 'think')  # default: high-contrast two-tone 想一想 board (item04); 'bar' -> item03
+        if kind in ('bar', 'question_bar'):
             q = clone_preinjected(s, 'M', 4, 15, fallback_deck=material, fallback_paste=paste)
             q.Name = '交互｜提问横条'
             q_txt = normalize(spec['question'])
@@ -2779,7 +4595,8 @@ class LessonRenderer:
         else:
             q = clone_preinjected(s, 'M', 4, 14, fallback_deck=material, fallback_paste=paste)
             q.Name = '交互｜思考板'
-            q_label = spec.get('prompt_title', '读一读：')
+            default_lbl = '读一读：' if kind == 'reading_task' else '想一想：'
+            q_label = spec.get('prompt_title', default_lbl)
             q_text = normalize(spec['question'])
             has_ans = bool(spec.get('answer'))
             qy = 135 if has_ans else 168
@@ -2808,7 +4625,7 @@ class LessonRenderer:
             else:
                 ans = raw_ans
             ans.Name = '交互｜揭晓板'
-            set_geometry(ans, 145, 248 if kind != 'reading_task' else 340, 670, 165)
+            set_geometry(ans, 145, 248 if kind in ('bar', 'question_bar') else 340, 670, 165)
             set_text_box(ans, spec['answer'], font=BODY, size=24, line=36, align=1, indent=48, anchor=3)
 
         if spec.get('callout'):
@@ -2826,6 +4643,7 @@ class LessonRenderer:
         title_sh = by_id(s, 19)
         title_sh.Name = '品读｜篇名'
         set_group_text(s.Shapes.Item('品读｜标题'), spec.get('section', '人物品读'))
+        _normalize_chrome(s, bg_name='品读｜背景', banner_name='品读｜横幅', title_name='品读｜标题')
 
         # Dynamic green frame sizing: only slides with an ACTUAL bottom board reserve bottom space;
         # bare reserve_bottom without a board never shoves the green frame up leaving a giant empty bottom void!
@@ -2857,20 +4675,12 @@ class LessonRenderer:
 
         if no_frame:
             board.Delete()
-            # Keep the bottom-right bamboo ornament consistent with fulltext/reading scroll slides
-            proto_bamboo = find_preinjected(s, 'L1', 2, 6)
-            if proto_bamboo is not None:
-                bl, bt_, bw, bh = geometry(proto_bamboo)
-                bamboo = proto_bamboo.Duplicate().Item(1)
-                bamboo.Name = '全文｜竹叶'
-                set_geometry(bamboo, bl, bt_, bw, bh)
-                send_behind(s, bamboo, s.Shapes.Item('品读｜横幅'))
             if fulltext_match:
                 title_sh.Delete()
                 body_sh.Delete()
                 for nm in ('全文｜原文', '全文｜篇名', '全文｜出处', '全文｜作者'):
-                    # 带一级标签的品读页：标签占用篇名位置，不再克隆篇名与作者，避免相互压盖
-                    if spec.get('theme_tag') and nm in ('全文｜篇名', '全文｜作者'):
+                    # 除非显式设了 hide_title: true，否则全程保留篇名与作者固定不动（theme_tag 自动锚定到篇名右侧空白区）
+                    if spec.get('hide_title') and nm in ('全文｜篇名', '全文｜作者'):
                         continue
                     # 带底部板书的无框品读页：底板占用出处区域，不再克隆出处避免压字露尾
                     if needs_bottom_space and nm == '全文｜出处':
@@ -2916,7 +4726,7 @@ class LessonRenderer:
             bot_res = 34.0 if needs_bottom_space else (94.0 if show_cite else 44.0)
             n_full = len(full)
             app_cands = (26, 25, 24, 22, 20) if n_full <= 55 else ((24, 23, 22, 20, 18.5, 17) if n_full <= 110 else (21, 20, 19, 18, 17, 16, 15, 14))
-            app_cands = self._shift_sz_cands('appreciation', app_cands)
+            app_cands = self._cap_study_cands('appreciation', app_cands)
             set_geometry(board, frame_l, base_top, frame_w, max_frame_h)
             tx, tw, sz, actual_h = smart_left_layout(
                 body_sh, full,
@@ -2926,25 +4736,38 @@ class LessonRenderer:
                 max_fill_ratio=0.83 if n_full <= 110 else 0.85,
                 sz_cands=app_cands,
                 line_ratio_fn=self._shift_line_fn('appreciation', lambda x: 1.38 if x >= 24 else (1.35 if x >= 21 else 1.28)),
-                width_deltas=(0.0, -8.0, -16.0),
+                width_deltas=(0.0, 10.0, -8.0, -16.0),
                 padding=pad_mode,
+                lock_size=True,
+                width_offset=float(self._ovr('appreciation', 'body_width_delta', 0.0) or 0.0),
             )
             cite_gap, cite_h = (16.0, 24.0) if show_cite else (0.0, 0.0)
             title_block = 36.0 if not hide_title else 0.0
-            block_h = title_block + actual_h + cite_gap + cite_h
-            raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if needs_bottom_space else max(248.0, min(max_frame_h, block_h + 110.0))
-            bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
+            alock = self._app_frame_locks.get(needs_bottom_space)
+            if alock is not None:
+                frame_l, frame_w = float(alock['frame_l']), float(alock['frame_w'])
+                bh, bt, board_y = float(alock['bh']), float(alock['bt']), alock['board_y']
+                block_top = float(alock['block_top'])
+                orig_top = float(alock['orig_top'])
+                cite_y = float(alock['cite_y'])
+                avail_bot = (cite_y - 14.0) if show_cite else (bt + bh - 22.0)
+                if orig_top + actual_h > avail_bot:
+                    orig_top = max(bt + 16.0 + title_block, avail_bot - actual_h)
+            else:
+                block_h = title_block + actual_h + cite_gap + cite_h
+                raw_bh = max(210.0, min(max_frame_h, block_h + 76.0)) if needs_bottom_space else max(248.0, min(max_frame_h, block_h + 110.0))
+                bh, bt, board_y = _center_framed_scroll(raw_bh, max_frame_h, bottom_board_h)
+                app_cite_pad = self._ovr('appreciation', 'cite_bottom_pad', None)
+                app_y_off = float(self._ovr('appreciation', 'body_y_offset', 0.0) or 0.0)
+                white_h = bh - 32.0
+                block_top = bt + 16.0 + max(14.0, (white_h - block_h) * 0.42 + app_y_off)
+                orig_top = block_top + title_block
+                cite_y = bt + bh - (float(app_cite_pad) + 42.0 if app_cite_pad is not None else 74.0)
             frame_rect = (frame_l, bt, frame_w, bh)
             set_geometry(board, frame_l, bt, frame_w, bh)
-            app_cite_pad = self._ovr('appreciation', 'cite_bottom_pad', None)
-            app_y_off = float(self._ovr('appreciation', 'body_y_offset', 0.0) or 0.0)
-            white_h = bh - 32.0
-            block_top = bt + 16.0 + max(14.0, (white_h - block_h) * 0.42 + app_y_off)
             if not hide_title:
                 set_geometry(title_sh, 240.0, block_top, 480.0, 32.0)
-            orig_top = block_top + title_block
             set_geometry(body_sh, tx, orig_top, tw, actual_h + 8.0)
-            cite_y = bt + bh - (float(app_cite_pad) + 42.0 if app_cite_pad is not None else 74.0)
 
         cite_sh = None
         if show_cite:
@@ -2961,7 +4784,9 @@ class LessonRenderer:
                 set_text_box(cite_sh, cite, font=BODY, size=18, line=24, align=3, color=GRAY)
                 align_citation_to_board(cite_sh, 84.0, 792.0, right_pad=30.0)
 
-        rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜', height_ratio=self._brush_ratio('appreciation'))
+        rects = apply_marks(s, material, body_sh, spec.get('marks', []), prefix='品读｜刷条｜',
+                            height_ratio=self._brush_ratio('appreciation'),
+                            default_color=spec.get('color') or 'blue')
         apply_red(body_sh, spec.get('red', []))
         apply_inline_notes(s, body_sh, spec.get('inline_notes'))
         if spec.get('translation'):
@@ -2971,21 +4796,31 @@ class LessonRenderer:
         if spec.get('focus_note'):
             place_board(s, material, {'kind': 'item36', 'text': spec['focus_note']}, layout='bottom', bottom_y=board_y)
         if spec.get('theme_tag'):
-            place_theme_tag(s, material, spec['theme_tag'])
+            tt_spec = spec['theme_tag']
+            def_st = 'viewpoint_dashed' if fulltext_match else 'l1_orange'
+            sec_nm = str(spec.get('section') or '').strip()
+            eff_st = def_st if isinstance(tt_spec, str) else (tt_spec.get('style') or def_st) if isinstance(tt_spec, dict) else def_st
+            place_theme_tag(s, material, tt_spec, default_style=def_st,
+                            locked_max_len=self._theme_tag_max_len.get((sec_nm, eff_st)))
         if spec.get('sequence_cards'):
             place_sequence_cards(s, material, spec['sequence_cards'], default_y=board_y if board_y is not None else (338.0 if needs_bottom_space else 156.0))
         if b:
-            place_board(s, material, b, layout='bottom' if needs_bottom_space else 'center', bottom_y=board_y)
+            b_gid = (self._continuity_groups.get('board_group_by_idx') or {}).get(self._cur_slide_idx)
+            place_board(s, material, b, layout='bottom' if needs_bottom_space else 'center', bottom_y=board_y,
+                        group_lock=self._board_group_locks.get(b_gid))
 
         if spec.get('callout') or spec.get('callouts'):
             obs = group_lines(char_boxes(body_sh))
             if cite_sh is not None:
                 obs.append(ink_box(cite_sh))
-            if not hide_title and not fulltext_match:
+            for meta_nm in ('全文｜篇名', '全文｜作者', '全文｜出处', '品读｜篇名', '品读｜出处'):
                 try:
-                    obs.append(ink_box(title_sh))
+                    obs.append(ink_box(s.Shapes.Item(meta_nm)))
                 except Exception:
                     pass
+            for sh_it in s.Shapes:
+                if sh_it.Name.startswith(('主题标签｜', '备注标签｜')):
+                    obs.append((sh_it.Left, sh_it.Top, sh_it.Left + sh_it.Width, sh_it.Top + sh_it.Height))
             if board_y is not None and bottom_board_h > 0:
                 obs.append((100.0, board_y - 6.0, 865.0, board_y + bottom_board_h + 6.0))
             place_callout(s, material, spec.get('callouts') or spec.get('callout'),
@@ -2998,39 +4833,67 @@ class LessonRenderer:
         keep_ids(s, {4, 5, 14})
         by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '表格｜背景', '表格｜横幅', '表格｜标题'
         set_group_text(s.Shapes.Item('表格｜标题'), spec.get('section', '古文通读'))
+        _normalize_chrome(s, bg_name='表格｜背景', banner_name='表格｜横幅', title_name='表格｜标题')
         has_bottom = bool(spec.get('board'))
         has_tag = bool(spec.get('theme_tag'))
-        top_y = 132.0 if has_tag else 116.0
-        tbl_h = (212.0 if has_bottom else 318.0) - (16.0 if has_tag else 0.0)
+        t_gid = (self._continuity_groups.get('table_group_by_idx') or {}).get(self._cur_slide_idx)
+        t_lock = self._table_group_locks.get(t_gid) if t_gid else None
+        if t_lock is not None:
+            tbl_box = t_lock['box']
+            tx, top_y, tw, tbl_h = tbl_box
+        else:
+            tx, tw = 134.0, 684.0
+            top_y = 134.0 if has_tag else 148.0
+            tbl_h = (200.0 if has_bottom else 268.0) - (16.0 if has_tag else 0.0)
+            tbl_box = (tx, top_y, tw, tbl_h)
         tbl_spec = spec.get('table') or spec
-        place_native_table(s, tbl_spec, box=(126.0, top_y, 708.0, tbl_h))
+        place_native_table(s, tbl_spec, box=tbl_box, table_lock=t_lock)
         if has_tag:
-            place_theme_tag(s, material, spec['theme_tag'])
+            sec_nm = str(spec.get('section') or '').strip()
+            tt_spec = spec['theme_tag']
+            eff_st = 'l1_orange' if isinstance(tt_spec, str) else (tt_spec.get('style') or 'l1_orange') if isinstance(tt_spec, dict) else 'l1_orange'
+            place_theme_tag(s, material, tt_spec, locked_max_len=self._theme_tag_max_len.get((sec_nm, eff_st)))
         if spec.get('title_note'):
             place_title_note(s, material, spec['title_note'])
         if has_bottom:
-            place_board(s, material, spec['board'], layout='bottom')
+            b_gid = (self._continuity_groups.get('board_group_by_idx') or {}).get(self._cur_slide_idx)
+            place_board(s, material, spec['board'], layout='bottom', group_lock=self._board_group_locks.get(b_gid))
         if spec.get('callout') or spec.get('callouts'):
             place_callout(s, material, spec.get('callouts') or spec.get('callout'),
-                          blocked=[(126.0, top_y, 834.0, top_y + tbl_h)])
+                          blocked=[(tx - 14.0, top_y - 14.0, tx + tw + 14.0, top_y + tbl_h + 14.0)])
         return s
 
     def build_board(self, deck, material, spec):
-        """Standalone native component slide for full-focus boards (item01..item11, item26 sequence cards, etc.)."""
+        """Standalone native component slide for full-focus boards (item01..item11, item26 sequence cards, badges, etc.)."""
         s = self._page_from(deck, SHARED, 1)
         keep_ids(s, {4, 5, 14})
         by_id(s, 4).Name, by_id(s, 5).Name, by_id(s, 14).Name = '组件｜背景', '组件｜横幅', '组件｜标题'
         set_group_text(s.Shapes.Item('组件｜标题'), spec.get('section', '语段研读'))
+        _normalize_chrome(s, bg_name='组件｜背景', banner_name='组件｜横幅', title_name='组件｜标题')
+        if spec.get('show_lesson_title') and self.fulltext_slide is not None:
+            for nm in ('全文｜篇名', '全文｜作者'):
+                try:
+                    src_sh = self.fulltext_slide.Shapes.Item(nm)
+                except Exception:
+                    continue
+                dst_sh = clone_textbox(s, src_sh)
+                dst_sh.Name = nm
         if spec.get('theme_tag'):
-            place_theme_tag(s, material, spec['theme_tag'])
+            sec_nm = str(spec.get('section') or '').strip()
+            tt_spec = spec['theme_tag']
+            eff_st = 'l1_orange' if isinstance(tt_spec, str) else (tt_spec.get('style') or 'l1_orange') if isinstance(tt_spec, dict) else 'l1_orange'
+            place_theme_tag(s, material, tt_spec, locked_max_len=self._theme_tag_max_len.get((sec_nm, eff_st)))
         if spec.get('title_note'):
             place_title_note(s, material, spec['title_note'])
         if spec.get('sequence_cards'):
             place_sequence_cards(s, material, spec['sequence_cards'], default_y=152.0)
         if spec.get('board'):
-            place_board(s, material, spec['board'], layout='center')
+            b_gid = (self._continuity_groups.get('board_group_by_idx') or {}).get(self._cur_slide_idx)
+            place_board(s, material, spec['board'], layout='center', group_lock=self._board_group_locks.get(b_gid))
         if spec.get('callout') or spec.get('callouts'):
-            place_callout(s, material, spec.get('callouts') or spec.get('callout'))
+            obs = [(sh_it.Left, sh_it.Top, sh_it.Left + sh_it.Width, sh_it.Top + sh_it.Height)
+                   for sh_it in s.Shapes if sh_it.Name.startswith(('板子｜', '序列卡', '全文｜篇名', '全文｜作者', '主题标签｜', '备注标签｜'))]
+            place_callout(s, material, spec.get('callouts') or spec.get('callout'), blocked=obs)
         return s
 
     def build_summary(self, deck, material, spec):
@@ -3092,11 +4955,11 @@ class LessonRenderer:
         if spec.get('divider_x') is not None:
             div_x = max(215.0, min(310.0, float(spec['divider_x'])))
         elif cols == 3:
-            div_x = 250.0
+            div_x = 240.0
         else:
             div_x = 270.0  # Matches native SHARED slide 16 proportion
 
-        side_pad = 28.0 if cols == 3 else 44.0
+        side_pad = 20.0 if cols == 3 else 44.0
         base_left = div_x + side_pad
         base_right = board_r - side_pad
         avail_w = base_right - base_left
@@ -3104,16 +4967,33 @@ class LessonRenderer:
         lower_w = avail_w
         upper_left = base_left
         upper_total_w = avail_w
-        gap = 18.0 if cols == 3 else (40.0 if cols == 2 else 0.0)
+        gap = 16.0 if cols == 3 else (40.0 if cols == 2 else 0.0)
         col_w = (upper_total_w - gap * (cols - 1)) / cols
+
+        def est_w(s):
+            return sum(0.55 if (ord(ch) < 128 or ch in 'āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü') else 1.0 for ch in s)
+
+        def alloc_col_widths(chunks_list, sz):
+            """Allocate column widths proportionally to each column's longest line so slightly longer definitions don't orphan-wrap."""
+            n_c = len(chunks_list)
+            usable = upper_total_w - gap * max(0, n_c - 1)
+            if n_c <= 1:
+                return [usable]
+            needs = [max(72.0, max((est_w(x) * (sz * 1.02) + 16.0 for x in ch), default=80.0)) for ch in chunks_list]
+            tot_need = sum(needs)
+            if tot_need <= usable:
+                slack = (usable - tot_need) / n_c
+                return [w + slack for w in needs]
+            min_cw = max(110.0, usable / n_c * 0.72)
+            scaled = [max(min_cw, usable * (w / max(1.0, tot_need))) for w in needs]
+            scale_fix = usable / max(1.0, sum(scaled))
+            return [w * scale_fix for w in scaled]
 
         def balance_chunks(items, n_cols, cw, sz):
             """Partition items sequentially into n_cols visually balanced columns by estimated wrapped lines."""
             if n_cols <= 1 or len(items) <= n_cols:
                 return [[x] for x in items] if len(items) <= n_cols else [items]
             cpl = max(5.0, cw / (sz * 1.02))
-            def est_w(s):
-                return sum(0.55 if (ord(ch) < 128 or ch in 'āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü') else 1.0 for ch in s)
             weights = [max(1, math.ceil(est_w(x) / cpl)) for x in items]
             n = len(items)
             if n_cols == 2:
@@ -3168,24 +5048,35 @@ class LessonRenderer:
             uline = round(usz * max(1.20, min(1.65, base_ur)), 1)
             if is_list and cols >= 2:
                 chunks = balance_chunks(k_lines, len(col_boxes), col_w, usz)
+                col_ws = alloc_col_widths(chunks, usz)
                 max_ch = 0.0
-                for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
-                    set_geometry(box, upper_left + c_idx * (col_w + gap), board_t + 16.0, col_w, 300.0)
+                orphan_wraps = 0
+                cx_tmp = upper_left
+                for c_idx, (box, ch_lines, cw_i) in enumerate(zip(col_boxes, chunks, col_ws)):
+                    set_geometry(box, cx_tmp, board_t + 16.0, cw_i, 300.0)
                     set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
                     max_ch = max(max_ch, ink_height(box))
-                upper_metrics.append((usz, uline, max_ch, chunks))
+                    n_lines = native_lines(box)
+                    if len(n_lines) > len(ch_lines):
+                        for ln_obj in n_lines:
+                            ln_t = ln_obj.Text.strip()
+                            if ln_t and '：' not in ln_t and ':' not in ln_t:
+                                cjk_n = sum(1 for ch in ln_t if '\u4e00' <= ch <= '\u9fff')
+                                orphan_wraps += 2 if cjk_n <= 2 else 1
+                    cx_tmp += cw_i + gap
+                upper_metrics.append((usz, uline, max_ch, chunks, orphan_wraps))
             else:
                 k_text = '\r'.join(k_lines) if is_list else k_lines
                 set_geometry(upper_sh, upper_left, board_t + 16.0, upper_total_w, 300.0)
                 set_text_box(upper_sh, k_text, font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
                 uh = ink_height(upper_sh)
-                upper_metrics.append((usz, uline, uh, None))
+                upper_metrics.append((usz, uline, uh, None, 0))
 
         # Jointly pick the most readable & harmonious (upper_sz, lower_sz, div_y)
         fixed_div_y = float(spec['divider_y']) if spec.get('divider_y') is not None else None
         preferred_div = board_t + board_h * 0.56  # ~307pt, matches SHARED slide 16's 304.7pt proportion
         best_choice = None
-        for u_rank, (usz, uline, uh, chunks) in enumerate(upper_metrics):
+        for u_rank, (usz, uline, uh, chunks, orphan_wraps) in enumerate(upper_metrics):
             for l_rank, (lsz, lline, lh) in enumerate(lower_metrics):
                 if fixed_div_y is not None:
                     div_y = max(200.0, min(388.0, fixed_div_y))
@@ -3209,15 +5100,15 @@ class LessonRenderer:
                         div_y = max(lo_y, min(hi_y, preferred_div * 0.65 + natural_div * 0.35))
                     else:
                         div_y = max(lo_y, min(hi_y, natural_div))
-                # Score: prioritize crisp readable upper_sz & lower_sz + identical/harmonious visual scale
+                # Score: prioritize crisp readable upper_sz & lower_sz + zero orphan line wraps
                 harmony_pen = abs(lsz - usz) * 1.8
-                score = u_rank * 4.0 + l_rank * 2.5 + harmony_pen
+                score = u_rank * 4.0 + l_rank * 2.5 + harmony_pen + orphan_wraps * 14.0
                 if best_choice is None or score < best_choice[0]:
                     best_choice = (score, usz, uline, uh, chunks, lsz, lline, lh, div_y)
 
         if best_choice is None:
             # Fallback to smallest measured sizes
-            usz, uline, uh, chunks = upper_metrics[-1]
+            usz, uline, uh, chunks, _ = upper_metrics[-1]
             lsz, lline, lh = lower_metrics[-1]
             div_y = fixed_div_y if fixed_div_y is not None else max(220.0, min(372.0, board_t + board_h * (uh / max(1.0, uh + lh))))
         else:
@@ -3240,25 +5131,28 @@ class LessonRenderer:
         l_ink_w = max(0.0, l_ink_r - l_ink_l)
 
         if is_list and cols >= 2 and chunks:
+            col_ws_final = alloc_col_widths(chunks, usz)
             col_ink_ws = []
-            for c_idx, (box, ch_lines) in enumerate(zip(col_boxes, chunks)):
-                set_geometry(box, base_left + c_idx * (col_w + gap), u_top, col_w, max(36.0, uh + 10.0))
+            cx_m = base_left
+            for c_idx, (box, ch_lines, cw_i) in enumerate(zip(col_boxes, chunks, col_ws_final)):
+                set_geometry(box, cx_m, u_top, cw_i, max(36.0, uh + 10.0))
                 set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
                 il, _, ir, _ = ink_box(box)
-                col_ink_ws.append(min(col_w, max(40.0, ir - il)))
+                col_ink_ws.append(min(cw_i, max(40.0, ir - il)))
+                cx_m += cw_i + gap
             sum_col_w = sum(col_ink_ws)
             spare_w = max(0.0, avail_w - sum_col_w)
             # Keep inter-column gutter crisp & comfortable (never a 130pt empty canyon)
-            tight_gap = max(24.0 if cols == 3 else 40.0, min(42.0 if cols == 3 else 64.0, spare_w / (cols + 0.6)))
+            tight_gap = max(20.0 if cols == 3 else 40.0, min(38.0 if cols == 3 else 64.0, spare_w / (cols + 0.6)))
             if sum_col_w + tight_gap * (cols - 1) > avail_w:
-                tight_gap = max(16.0, (avail_w - sum_col_w) / max(1, cols - 1))
+                tight_gap = max(14.0, (avail_w - sum_col_w) / max(1, cols - 1))
             u_block_w = sum_col_w + tight_gap * (cols - 1)
             group_w = max(u_block_w, l_ink_w)
             extra_x = max(0.0, avail_w - group_w)
             content_left = base_left + min(42.0, extra_x * 0.45)
             cur_x = content_left
-            for c_idx, (box, ch_lines, cw_ink) in enumerate(zip(col_boxes, chunks, col_ink_ws)):
-                box_w = min(base_right - cur_x, max(cw_ink + 18.0, col_w if c_idx == len(chunks) - 1 else cw_ink + 14.0))
+            for c_idx, (box, ch_lines, cw_ink, cw_alloc) in enumerate(zip(col_boxes, chunks, col_ink_ws, col_ws_final)):
+                box_w = min(base_right - cur_x, max(cw_ink + 16.0, cw_alloc if c_idx == len(chunks) - 1 else cw_ink + 14.0))
                 set_geometry(box, cur_x, u_top, box_w, max(36.0, uh + 10.0))
                 set_text_box(box, '\r'.join(ch_lines), font=BODY, size=usz, line=uline, align=1, indent=0, anchor=1)
                 cur_x += cw_ink + tight_gap
@@ -3317,14 +5211,124 @@ def progress(message):
     print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
 
 
-def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False, sample_pages=False, layout_overrides_path=None):
+def _pick_extremal_slides(plan_slides: list[dict], geom_rep: dict) -> list[int]:
+    """Select <=8 highest-density representative slides (plus any geometry-flagged pages) for 1-sheet review."""
+    picks = []
+    def add(p):
+        if 1 <= p <= len(plan_slides) and p not in picks:
+            picks.append(p)
+
+    for e in geom_rep.get('errors', []) + geom_rep.get('warnings', []):
+        add(int(e['page']))
+
+    # Fulltext, densest reading, densest study_split, callout/longest study_wide, appreciation with board, table, summary
+    for idx, sl in enumerate(plan_slides, 1):
+        if sl.get('type') == 'fulltext':
+            add(idx)
+            break
+    reading_cands = [(len(str(sl.get('label', '')) + str(sl.get('callout', ''))), idx)
+                     for idx, sl in enumerate(plan_slides, 1) if sl.get('type') == 'reading']
+    if reading_cands:
+        add(max(reading_cands)[1])
+    split_cands = [(len(sl.get('definitions', [])), idx)
+                   for idx, sl in enumerate(plan_slides, 1) if sl.get('type') == 'study_split']
+    if split_cands:
+        add(max(split_cands)[1])
+    wide_list = [((100 if (sl.get('callout') or sl.get('translation')) else 0) + len(sl.get('original', '')), idx)
+                 for idx, sl in enumerate(plan_slides, 1) if sl.get('type') == 'study_wide']
+    if wide_list:
+        add(max(wide_list)[1])
+    app_list = [((100 if (sl.get('board') or sl.get('callout')) else 0), idx)
+                for idx, sl in enumerate(plan_slides, 1) if sl.get('type') == 'appreciation']
+    if app_list:
+        add(max(app_list)[1])
+    for idx in range(len(plan_slides), 0, -1):
+        if plan_slides[idx - 1].get('type') == 'board':
+            add(idx)
+            break
+    for idx, sl in enumerate(plan_slides, 1):
+        if sl.get('type') in ('table', 'summary'):
+            add(idx)
+    return sorted(picks[:8])
+
+
+def _export_extremal_sheet(deck, slide_indices: list[int], sheet_path: Path, tmp_dir: Path):
+    """Export <=8 key slides in-process (no second PPTX open!) and stitch 1 lightweight labeled JPEG."""
+    if not slide_indices:
+        return
+    pngs = []
+    for idx in slide_indices:
+        p = tmp_dir / f'ext-{idx:03d}.png'
+        deck.Slides.Item(idx).Export(str(p), 'PNG', 960, 540)
+        pngs.append((idx, p))
+    try:
+        from PIL import Image, ImageDraw
+        cols = 2 if len(pngs) <= 4 else 3
+        rows = math.ceil(len(pngs) / cols)
+        tw, th = 480, 270
+        canvas = Image.new('RGB', (cols * tw, rows * th), (245, 242, 235))
+        draw = ImageDraw.Draw(canvas)
+        for k, (s_idx, fp) in enumerate(pngs):
+            with Image.open(fp) as image:
+                im = image.convert('RGB').resize((tw, th), Image.Resampling.LANCZOS)
+            gx, gy = (k % cols) * tw, (k // cols) * th
+            canvas.paste(im, (gx, gy))
+            draw.rectangle([gx + 6, gy + 6, gx + 68, gy + 30], fill=(30, 30, 30))
+            draw.text((gx + 14, gy + 11), f'P{s_idx:02d}', fill=(255, 255, 255))
+        sheet_path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(str(sheet_path), format='JPEG', quality=82, optimize=True)
+        progress(f'已同进程导出 {len(pngs)} 张极值页拼图 -> {sheet_path} ({sheet_path.stat().st_size // 1024} KB)')
+    except ImportError:
+        raise RuntimeError('生成巡检拼图需要安装 Pillow')
+
+
+def patch_pages(plan, out_path, only_slides):
+    from final_review import noted, ordered
+    from zipfile import ZipFile
+    slides = plan['slides']
+    if not re.fullmatch(r'\s*\d+(?:\s*,\s*\d+)*\s*', only_slides):
+        raise ValueError('--only-slides 请用逗号分隔正整数页码')
+    targets = {int(v) for v in only_slides.split(',')}
+    if min(targets) < 1 or max(targets) > len(slides):
+        raise ValueError('局部重渲页码超出计划')
+    if not out_path.is_file():
+        raise ValueError('--only-slides 需指定已有成品')
+    with ZipFile(out_path) as z:
+        paths = ordered(z)
+        if len(paths) != len(slides):
+            raise ValueError('计划与成品页数不同，请整课重渲')
+        for i, (path, spec) in enumerate(zip(paths, slides), 1):
+            if i not in targets and noted(z, path).split() != spec.get('notes', '').split():
+                raise ValueError(f'第 {i} 页备注与计划不符，请核对成品或整课重渲')
+    work = targets.copy()
+    if any(slides[i-1]['type'] in ('reading', 'appreciation') for i in targets):
+        first = next((i for i, spec in enumerate(slides, 1) if spec['type']=='fulltext'), None)
+        if first:
+            work.add(first)
+    return targets, sorted(work)
+
+
+def review_deck(deck, slides, sheet, folder):
+    from com_geometry_audit import audit_open_deck
+    report = audit_open_deck(deck)
+    progress(f"COM 几何检查：{report['error_count']} 错误，{report['warning_count']} 提醒")
+    for item in report['errors'] + report['warnings']:
+        print(f"P{item['page']:02d} {item['code']}：{item['message']}")
+    if sheet:
+        _export_extremal_sheet(deck, _pick_extremal_slides(slides, report), Path(sheet), Path(folder))
+    return report
+
+
+def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, transcript_path=None, skip_gate=False, sample_pages=False, layout_overrides_path=None,
+                *, only_slides=None, review_sheet_path=None, skip_geom_gate=False, style_preset=None, metrics_out_path=None):
     t_start = time.perf_counter()
     progress('读取规划与检查原稿')
     plan = json.loads(Path(plan_path).read_text(encoding='utf-8-sig'))
-    layout_overrides = {}
+    raw_overrides = None
     if layout_overrides_path:
-        raw_ovr = json.loads(Path(layout_overrides_path).read_text(encoding='utf-8-sig'))
-        layout_overrides = validate_layout_overrides(raw_ovr)
+        raw_overrides = json.loads(Path(layout_overrides_path).read_text(encoding='utf-8-sig'))
+    active_preset = style_preset or plan.get('style_preset') or 'prose_balanced'
+    layout_overrides = resolve_layout_overrides(raw_overrides, style_preset=active_preset)
     if not skip_gate and not sample_pages:
         from harness_gate import check_plan
         gate_errors, gate_warnings = check_plan(plan, recording_path, transcript_path)
@@ -3334,11 +5338,18 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
             for e in gate_errors:
                 print(f'[Harness拦截] {e}')
             raise SystemExit(1)
+    if only_slides is not None and sample_pages:
+        raise ValueError('--only-slides 不能与 --sample-pages 一起使用')
+    if review_sheet_path and Path(review_sheet_path).suffix.lower() not in ('.jpg', '.jpeg'):
+        raise ValueError('巡检拼图请使用 .jpg 或 .jpeg')
+    all_slides = plan['slides']
+    study_base_size = compute_study_base_size(all_slides)
+    sampled = None
     if sample_pages:
-        sampled = select_sample_slides(plan['slides'])
+        sampled = select_sample_slides(all_slides)
         plan = {**plan, 'slides': [spec for _, spec in sampled]}
         labels = ', '.join(f'P{idx:02d}({spec.get("type")})' for idx, spec in sampled)
-        progress(f'样页抽检模式：仅渲染 {len(sampled)} 页代表版式 [{labels}]')
+        progress(f'样页抽检模式：仅渲染 {len(sampled)} 页代表版式 [{labels}]（体裁预设：{active_preset}）')
     level = plan['level']
     meta = {
         'title': plan['title'],
@@ -3349,11 +5360,18 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
     out_path = Path(out_pptx).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    slides = plan['slides']
+    sample_metrics = None
+    targets = set()
+    if only_slides is not None:
+        targets, indices = patch_pages(plan, out_path, only_slides)
+        plan = {**plan, 'slides': [slides[i-1] for i in indices]}
+
     clear_render_caches()
     progress(f'Stage 1/3 启动 PowerPoint，{level} 共 {len(plan["slides"])} 页')
     slide_injections = collect_slide_injections(plan, level)
     with quiet_powerpoint() as app, tempfile.TemporaryDirectory(prefix='render-lesson-', dir=out_path.parent) as work:
-        renderer = LessonRenderer(app, level, meta, can_park=True, layout_overrides=layout_overrides)
+        renderer = LessonRenderer(app, level, meta, can_park=True, layout_overrides=layout_overrides, study_base_size=study_base_size)
         scratch = Path(work) / (uuid4().hex + '.pptx')
         shutil.copyfile(LEVEL_MASTERS[level], scratch)
 
@@ -3382,6 +5400,13 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
         deck = app.Presentations.Open(str(scratch), 0, 0, 0)
         try:
             renderer.render_preinjected(deck, plan['slides'])
+            if not targets:
+                report = review_deck(deck, slides, review_sheet_path, work)
+                if sample_pages and sampled is not None:
+                    sample_metrics = collect_sample_metrics(
+                        deck, sampled, style_preset=active_preset, effective_overrides=layout_overrides
+                    )
+                    print(format_sample_metrics_summary(sample_metrics), flush=True)
             progress('Stage 3/3 保存课件')
             deck.Save()
         finally:
@@ -3389,15 +5414,52 @@ def render_plan(plan_path, out_pptx, state_map_path=None, recording_path=None, t
                 deck.Saved = True
             deck.Close()
 
+        if targets:
+            merged = Path(work) / 'merged.pptx'
+            shutil.copyfile(out_path, merged)
+            deck = app.Presentations.Open(str(merged), 0, 0, 0)
+            try:
+                for local, page in enumerate(indices, 1):
+                    if page in targets:
+                        if deck.Slides.InsertFromFile(str(scratch), page-1, local, local) != 1:
+                            raise ValueError(f'第 {page} 页插入失败')
+                        deck.Slides.Item(page+1).Delete()
+                report = review_deck(deck, slides, review_sheet_path, work)
+                deck.Save()
+            finally:
+                deck.Saved = True
+                deck.Close()
+            scratch = merged
+            renderer.state_map = [
+                dict(page=i, type=spec['type'], section=spec.get('section',''), notes=spec.get('notes',''))
+                for i, spec in enumerate(slides, 1)
+            ]
+
         # Verify zero default placeholders before committing output
         progress('Stage 3/3 检查占位框并写入成品')
         check_placeholders(scratch)
+        if not report['passed'] and not (skip_geom_gate or sample_pages):
+            failed = out_path.with_suffix('.failed-geom.pptx')
+            scratch.replace(failed)
+            raise SystemExit(f'几何检查未通过，原成品未动，检查副本见 {failed}')
         scratch.replace(out_path)
 
     map_path = Path(state_map_path) if state_map_path else out_path.with_name('state-map.json')
     map_path.parent.mkdir(parents=True, exist_ok=True)
-    map_path.write_text(json.dumps({'level': level, 'title': meta['title'], 'slides': renderer.state_map},
-                                   ensure_ascii=False, indent=2), encoding='utf-8')
+    state_payload = {
+        'level': level,
+        'title': meta['title'],
+        'style_preset': active_preset,
+        'slides': renderer.state_map,
+        'geometry_audit': report,
+    }
+    if sample_metrics is not None:
+        state_payload['sample_metrics'] = sample_metrics
+        m_path = Path(metrics_out_path) if metrics_out_path else out_path.with_name(f'{out_path.stem}-metrics.json')
+        m_path.parent.mkdir(parents=True, exist_ok=True)
+        m_path.write_text(json.dumps(sample_metrics, ensure_ascii=False, indent=2), encoding='utf-8')
+        progress(f'样页疏密体检单 -> {m_path}')
+    map_path.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2), encoding='utf-8')
     elapsed = time.perf_counter() - t_start
     progress(f'Rendered {len(renderer.state_map)} slides ({level}) in {elapsed:.1f}s '
           f'(0-clipboard, injected={injected_cnt}, cache: tpl={len(renderer._tpl_cache)}, '
@@ -3413,8 +5475,13 @@ def main():
     p.add_argument('--recording', type=Path, help='录音稿路径（启用逐句覆盖门禁）')
     p.add_argument('--transcript', type=Path, help='带标记逐字稿路径（启用【】标记去向门禁）')
     p.add_argument('--skip-gate', action='store_true', help='跳过 Harness 渲染前门禁')
-    p.add_argument('--sample-pages', action='store_true', help='仅渲染每个版式族的 1 张代表页，用于快速视觉微调')
+    p.add_argument('--review-sheet', type=Path, help='输出最多 8 张关键页的 JPG 巡检拼图')
+    p.add_argument('--only-slides', help='在已有成品上局部替换页码，如 26,33')
+    p.add_argument('--no-geom-gate', action='store_true', help='记录几何错误但不阻断保存，仅供试排')
+    p.add_argument('--sample-pages', action='store_true', help='仅渲染每个版式族的 1 张代表页，并输出疏密体检单')
     p.add_argument('--layout-overrides', type=Path, help='可选版式微调 JSON（同版式族全局生效，不改文字与切页）')
+    p.add_argument('--style-preset', choices=tuple(STYLE_PRESETS), help='可选体裁预设起点：lyric_airy / prose_balanced / long_compact')
+    p.add_argument('--metrics-out', type=Path, help='样页疏密体检 JSON 输出路径（默认 <output>-metrics.json）')
     args = p.parse_args()
     render_plan(
         args.plan,
@@ -3425,6 +5492,8 @@ def main():
         args.skip_gate,
         sample_pages=args.sample_pages,
         layout_overrides_path=args.layout_overrides,
+        only_slides=args.only_slides, review_sheet_path=args.review_sheet, skip_geom_gate=args.no_geom_gate,
+        style_preset=args.style_preset, metrics_out_path=args.metrics_out,
     )
 
 

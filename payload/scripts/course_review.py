@@ -1,6 +1,6 @@
 """Read both source standards; audit the saved presentation or just check edit-mode prompts."""
 from pathlib import Path
-import argparse, sys, zipfile, posixpath, json
+import argparse, sys, zipfile, posixpath, json, re
 sys.stdout.reconfigure(encoding="utf-8")
 from xml.etree import ElementTree as E
 P="http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -20,21 +20,72 @@ def check(file):
                 if not t or t == "vv" or t.startswith(("单击此处添加","Click to add")):
                     issues.append(f"第{i}页：{ph.get('type','obj')} 默认占位框")
     if issues:raise SystemExit("\n".join(issues))
+
+def _catalog_from_text(source, recording):
+    from harness_gate import (read_transcript_text, extract_transcript_spoken_text,
+                              split_recording_sentences, _spoken_lines, _cut_post_lesson)
+    tables = []
+    if source and source.suffix.lower() == '.docx':
+        from read_source import docx_content
+        lines, tables = docx_content(source)
+        raw = _cut_post_lesson('\n'.join(text for text, _ in lines))
+    else:
+        raw = _cut_post_lesson(read_transcript_text(source)) if source else ''
+    # Prefer explicit originals. Tables and ordinary narration are not interchangeable.
+    paras = re.findall(r'(?m)^[ \t]*>[ \t]*([^\n]+)', raw)
+    paras = [p.strip() for p in paras if not p.strip().startswith(('配套说明', '说明：', '说明:'))]
+    if not paras and tables:
+        paras = [row[0] for table in tables for row in table['rows']
+                 if len(row)==1 and '【' not in row[0] and re.search('[。！？]',row[0])]
+    if not paras and '【全文展示页】' in raw:
+        block = re.split(r'【环节(?:名称)?[：:]|\n#', raw.split('【全文展示页】', 1)[1], 1)[0]
+        paras = re.findall(r'【([^【】\n]+[。！？][^【】\n]*)】', block)
+    if not paras:
+        paras = [m.strip() for m in re.findall(r'(?m)^[ \t]*\|([^|\n]+)\|[ \t]*$', raw)
+                 if '【' not in m and re.search('[。！？]', m)]
+    if not paras:
+        paras = re.findall(r'【出示[「“]([^」”]+)[」”]】', raw)
+    if recording:
+        spoken = _spoken_lines(recording.read_text(encoding='utf-8-sig'))
+    else:
+        spoken = extract_transcript_spoken_text('\n'.join(
+            line for line in raw.splitlines() if not line.lstrip().startswith(('|', '>'))))
+    sents = split_recording_sentences(spoken)
+    if recording and not sents:
+        raise ValueError('录音稿没有可核对的口播')
+    return {'paragraphs': paras, 'recording': [{'text': x} for x in sents]}
+
+
 def audit_entry(args):
     from final_review import audit,display,rules,DOCS,standard_files
     source,recording=args.source,args.recording
-    if recording and (not source or source.suffix.lower()!='.pdf'):
-        raise ValueError('--recording 须配合支持的带标记 PDF')
+    if recording and not recording.is_file(): raise ValueError(f"找不到录音稿：{recording}")
     data=None
     if source:
         if not source.is_file(): raise ValueError(f'找不到原稿：{source}')
-        if source.suffix.lower()=='.pdf':
+        suf = source.suffix.lower()
+        if suf == '.pdf':
             if not recording: raise ValueError('带标记 PDF 需要同时提供 --recording 录音稿.md')
             from lesson_source import catalog
             data=catalog(source,recording)
-        elif source.suffix.lower()!='.docx':
+        elif suf in ('.md', '.txt', '.docx'):
+            data=_catalog_from_text(source, recording)
+        else:
             raise ValueError('该来源格式未接入：不传 --source 可检查成品结构，再人工对原稿')
+    elif recording:
+        data=_catalog_from_text(None, recording)
     rep=audit(args.pptx,level=args.level,scope=args.scope,catalog=data)
+    if getattr(args, 'geom', False):
+        from com_geometry_audit import audit_pptx_file
+        grep = audit_pptx_file(args.pptx)
+        rep['geom_audit'] = grep
+        rep['executed'].append('COM几何')
+        for gw in grep['warnings']:
+            rep['pending'].append(dict(page=gw['page'], rule=f"COM几何｜{gw['code']}", message=gw['message'], basis='COM实测字形包围盒'))
+        for ge in grep['errors']:
+            rep['errors'].append(dict(page=ge['page'], rule=f"COM几何｜{ge['code']}", message=ge['message'], basis='COM实测字形包围盒断言'))
+    else:
+        rep['pending'].append(dict(page='全课', rule='COM几何', message='已跳过，压字、溢出须另查。', basis='仅检查静态 XML'))
     required=set(rep['component_pages'])
     basis=rules()
     def finding(i,msg):
@@ -70,6 +121,8 @@ def main():
     a.add_argument('pptx',type=Path)
     a.add_argument('--level',choices=['L1','L2','L3'])
     a.add_argument('--scope',choices=['lesson','group'],default='lesson')
+    a.add_argument('--geom',action='store_true',default=True,help='启用 PowerPoint COM 实测字形包围盒几何体检（默认开启）')
+    a.add_argument('--no-geom',dest='geom',action='store_false',help='跳过 COM 几何体检，仅查静态 XML')
     for opt in ('source','recording','components','report'):a.add_argument('--'+opt,type=Path)
     args=p.parse_args()
     if args.mode=="rules":
