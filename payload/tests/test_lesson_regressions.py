@@ -47,7 +47,7 @@ class GateTests(unittest.TestCase):
         plan = json.loads((folder / 'lesson_plan.json').read_text('utf-8-sig'))
         source = folder / '逐字稿.md'
         baseline_errors = gate.check_plan(plan, transcript_path=source)[0]
-        self.assertTrue(all('未授权词义' in error or '不同原文分句' in error for error in baseline_errors), baseline_errors)
+        self.assertTrue(all('未授权词义' in error or '不同原文分句' in error or '含英文标点' in error for error in baseline_errors), baseline_errors)
         plan['slides'][0]['notes'] += '大家跟我去参观博物馆吧！'
         self.assertIn('稿外备注', str(gate.check_plan(plan, transcript_path=source)[0]))
 
@@ -115,7 +115,7 @@ class GateTests(unittest.TestCase):
         text = '[珍惜春光]〔走到桥边〕正文内容。'
         self.assertEqual(self.check(text, '正文内容。', label='珍惜春光', translation='走到桥边'), ([], []))
         errors, _ = self.check(text, '[编造的开场白]', type='prompt', question='〔谁去了海边？〕', answer='[陌生人]')
-        for msg in ('残留', '稿外提问', '稿外答案'):
+        for msg in ('残留', '稿外提问', '想一想页严禁同页出答案'):
             self.assertIn(msg, str(errors))
 
     def test_named_board_continuation(self):
@@ -135,7 +135,7 @@ class GateTests(unittest.TestCase):
         path = self.docx([('', '先看春雨。')])
         errors, warnings = self.check(path, '另编一句话。【提示】', type='prompt', question='先看春雨，明天去哪里？',
                                      answer='去远方。', label='山水', board={'text': '景色'}, translation='外面下雨了')
-        for msg in ('稿外提问', '稿外答案', '稿外备注', '残留'):
+        for msg in ('稿外提问', '想一想页严禁同页出答案', '稿外备注', '残留'):
             self.assertIn(msg, str(errors))
         self.assertEqual(sum('来源待核' in w for w in warnings), 3)
         self.assertNotIn('花字', str(errors))
@@ -145,7 +145,9 @@ class GateTests(unittest.TestCase):
             self.assertTrue(self.check('【高亮】先看春雨。', **field)[0])
 
     def test_prompt_inside_marker_only(self):
-        self.assertEqual(self.check('【思考：雨停了吗？】【答案：雨停了。】雨停了吗？雨停了。', '雨停了吗？雨停了。', type='prompt', question='雨停了吗？', answer='雨停了。')[0], [])
+        self.assertEqual(self.check('【思考：雨停了吗？】雨停了吗？', '雨停了吗？', type='prompt', question='雨停了吗？')[0], [])
+        errs, _ = self.check('【思考：雨停了吗？】【答案：雨停了。】雨停了吗？雨停了。', '雨停了吗？雨停了。', type='prompt', question='雨停了吗？', answer='雨停了。')
+        self.assertTrue(any('想一想页严禁同页出答案' in e for e in errs), errs)
         self.assertTrue(self.check('【思考：雨停了吗？】', '雨停了吗？')[0])
 
     def test_progressive_board(self):

@@ -7,6 +7,9 @@ import json
 import posixpath
 import re
 
+from lesson_policy import citation_matches_title, default_lesson_citation
+from study_group import find_ascii_punctuation_errors
+
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = {
     '排版规范': 'archive/小古文PPT制作排版参考及规范/小古文PPT制作排版参考及规范.md',
@@ -51,6 +54,7 @@ BASIS = {
     '按人物区分': ('重要问题', '一个人固定一个颜色'),
     '道理板': ('重要问题', '道理如果遮挡原文'),
     '篇名书名号': ('用户裁定', '全文页标题统统不加书名号'),
+    '研读出处': ('用户裁定', '出处固定写篇名「——选自《篇名》」'),
 }
 # Pending visual/source work follows the actual page inventory. The machine never signs it off.
 MANUAL = {
@@ -81,6 +85,16 @@ MANUAL = {
 P='{http://schemas.openxmlformats.org/presentationml/2006/main}'
 A='{http://schemas.openxmlformats.org/drawingml/2006/main}'
 R='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+
+_PINYIN_PAREN_RE = re.compile(r'[（(][a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü\s]+[）)]')
+_QUOTE_EQUIV_TABLE = str.maketrans({'“': '"', '”': '"', '‘': "'", '’': "'"})
+
+
+def normalize_spoken_for_compare(text):
+    """Flatten spoken text (stripping whitespace/pinyin parens) and normalize CJK/ASCII quotes."""
+    s = _PINYIN_PAREN_RE.sub('', str(text or ''))
+    s = s.replace('\r', '').replace('\n', '').replace('\v', '').replace('\u200b', '').replace(' ', '')
+    return s.translate(_QUOTE_EQUIV_TABLE)
 
 def standard_files():
     return {k: ROOT/f for k,f in DOCS.items()}
@@ -169,16 +183,22 @@ def form(sh):
 def is_source(sh):
     return name(sh) in ('课文原文','研读｜原文','全文｜原文') and not plain(sh).lstrip().startswith('——')
 
+_SECTION3_SUFFIXES = ('品读', '赏析', '辨析', '探究', '拓展', '鉴赏', '研析', '细读', '深读', '精析', '感悟', '延伸', '升华', '分析')
+
 def kind(ss,idx):
     texts={plain(o).strip() for o in ss if plain(o).strip()}; ns={name(o) for o in ss}
     if ns & {'字词释义','第二词释义','研读｜释义','研读｜词义板','研读｜词义板头'} or ('词义解释' in texts):return '释词'
     if '文言知识' in texts:return '总结'
-    if len(texts)==1 and (next(iter(texts)) in ('古文精读','古文通读','语段研读','总结与收获') or next(iter(texts)).endswith('品读')):return '环节'
+    if len(texts)==1:
+        only=next(iter(texts))
+        is_transition_layout=(len(ss)<=4 and not any('｜' in n for n in ns) and 2<=len(only)<=6 and not re.search(r'[。！？；，、：:?]', only))
+        if only in ('古文精读','古文通读','语段研读','总结与收获') or only.endswith(_SECTION3_SUFFIXES) or is_transition_layout:
+            return '环节'
     if any(n.startswith('交互｜') for n in ns):return '其他研读'
     if '古文通读' in texts or any(n.startswith('通读｜') for n in ns):return '通读'
     if any(n.startswith(('表格｜','组件｜')) for n in ns):return '其他研读'
     if '语段研读' in texts or '研读｜原文' in ns:return '其他研读'
-    if any(t.endswith('品读') for t in texts):return '第三环节'
+    if any(n.startswith('品读｜') for n in ns) or any(t.endswith(_SECTION3_SUFFIXES) for t in texts):return '第三环节'
     if '全文｜原文' in ns or (idx==2 and ('课文篇名' in ns or any(is_source(o) for o in ss))):return '全文'
     return '其他'
 
@@ -215,6 +235,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
             donor=next(o for o in shapes(mz,ordered(mz)[3]) if plain(o)=='起因')
     elif level is not None and level not in ('L2','L3'):raise ValueError('级别必须为 L1、L2 或 L3')
     base_forms={}
+    fulltext_title = ''
     total=0;summary=[]; transitions=[]; component_pages=[]; headings=defaultdict(list)
     with ZipFile(pptx) as z:
         paths=ordered(z)
@@ -238,8 +259,21 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
             for o in ss:
                 if name(o) in ('全文｜篇名', '品读｜篇名', '课文篇名'):
                     t_val = plain(o).strip()
+                    if t_val and not fulltext_title:
+                        fulltext_title = t_val
                     has_outer_book_marks = bool(re.fullmatch(r'《[^《》]+》(?:[（(][^）)]+[）)])?', t_val))
                     test(i, '篇名书名号', not has_outer_book_marks, f'{name(o)} 不应加外层书名号：{t_val}')
+            if fulltext_title:
+                for o in ss:
+                    if name(o) == '研读｜出处':
+                        c_val = plain(o).strip()
+                        if c_val:
+                            test(
+                                i,
+                                '研读出处',
+                                citation_matches_title(c_val, fulltext_title),
+                                f'研读｜出处误写为「{c_val}」，应使用本课篇名「{default_lesson_citation(fulltext_title)}」',
+                            )
             originals=[o for o in ss if is_source(o)]
             if kind_ in ('全文','通读','释词'):
                 if len(originals)!=1:
@@ -280,7 +314,13 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                         test(i,'原文左对齐和缩进',align in ('l','just'),f'正文应为左起自然排版（左对齐或两端对齐），实际 algn={align!r}。')
                     rp=p.find(f'{A}r/{A}rPr')
                     if pp is not None and pp.get('indent') is not None and rp is not None and rp.get('sz'):
-                        test(i,'原文左对齐和缩进',abs(int(pp.get('indent'))/12700-2*int(rp.get('sz'))/100)<1,'原生首行缩进不等于两字。')
+                        indent_pt = int(pp.get('indent')) / 12700
+                        sz = int(rp.get('sz')) / 100
+                        if align == 'just':
+                            ok_indent = (2 * sz - 1.5) <= indent_pt <= (2.40 * sz + 0.5)
+                        else:
+                            ok_indent = abs(indent_pt - 2 * sz) < 1
+                        test(i,'原文左对齐和缩进',ok_indent,'原生首行缩进不等于两字。')
                     elif kind_ in ('全文','通读','释词'):
                         pending(i,'原文左对齐和缩进','段落属性继承：用 PowerPoint 确认有效首行缩进。')
                 if kind_=='全文':base_forms[txt]=(form(o),tuple(paragraphs),i)
@@ -300,6 +340,10 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                     test(i,'固定板头','词义解释' in textset,'一级标签须为“词义解释”，分类标签不能代替板头。',('词义板头',))
                 elif '词义解释' not in textset:
                     pending(i,'固定板头','当前右栏板头非“词义解释”（如句意/释义扩展），请结合教学意图确认。')
+                has_syntax_board = any(name(obj).startswith('板子｜句式') or '句式' in name(obj) for obj in ss)
+                has_study_brush = any(name(obj).startswith(('刷色｜','研读｜刷条｜')) for obj in ss)
+                if not has_syntax_board:
+                    test(i,'刷色层次',has_study_brush,'词义解释页缺少左侧原文高亮刷条（研读｜刷条｜），请补充当前讲词所在分句高亮。')
                 defs=[o for o in ss if name(o) in ('字词释义','第二词释义','研读｜释义')]
                 if not defs:pending(i,'词义字体','未识别独立释义正文对象，不能自动判定词义字体。')
                 for o in defs:
@@ -348,6 +392,18 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
                 else:pending(i,'结构花字母版','请与本级母版结构花字字号、字效对照。')
             if re.search(r'【[^】]+】',n):
                 test(i,'备注口播',False,'备注保留了制作标记【】。')
+            # Hard Gate: check disallowed ASCII punctuation inside CJK-bearing visible text
+            slide_punct_checked = False
+            for o in ss:
+                txt_o = plain(o).strip()
+                if not txt_o:
+                    continue
+                bad_p = find_ascii_punctuation_errors(txt_o)
+                if bad_p:
+                    test(i, '标点', False, f'{name(o)} 含英文标点 {" ".join(bad_p)}：{txt_o[:28]}')
+                    slide_punct_checked = True
+            if not slide_punct_checked:
+                test(i, '标点', True, '')
             # Hard Gate 3: check obvious out-of-canvas clipping on core content/callout shapes
             for o in ss:
                 nm_o = name(o)
@@ -361,9 +417,7 @@ def audit(pptx, *, level=None, scope='lesson', catalog=None):
             test(0,'页序',len(read)==len(study)==1 and read[0]<study[0],'整课应先“古文通读”、后“语段研读”，各有一张固定环节页。')
             test(total,'唯一总结',summary==[total] and transitions==[total-1],'应以一张“总结与收获”过渡页和唯一总结正文结束。',('总结正文',))
             if catalog and catalog.get('recording'):
-                # Strip zero-width spaces and voice-actor pronunciation parens like （shuò） when comparing spoken text
-                pinyin_re = re.compile(r'[（(][a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü\s]+[）)]')
-                flatten=lambda s:pinyin_re.sub('', s.replace('\r','').replace('\n','').replace('\v','').replace('\u200b','').replace(' ',''))
+                flatten = normalize_spoken_for_compare
                 expected=''.join(flatten(t['text']) for t in catalog['recording'])
                 actual=''.join(flatten(t) for t in notes)
                 pos=0

@@ -1,24 +1,79 @@
 {
-  "version": 2,
+  "version": 3,
+  "rejected_benchmarks": ["岳阳楼记", "齐桓晋文之事"],
   "explicit_term_emphasis": "EXPLICIT_TERM_EMPHASIS",
-  "callout_colors": {"structure": "yellow", "prompt_question": "green", "reveal_keyword": "blue", "atmosphere": "orange"},
-  "callout_forbidden": ["knowledge", "definition", "moral", "complete_answer", "declarative_board"],
+  "callout_colors": {
+    "structure": "yellow",
+    "prompt_question": "green",
+    "reveal_keyword": "blue",
+    "atmosphere": "orange"
+  },
+  "callout_forbidden": [
+    "knowledge",
+    "definition",
+    "moral",
+    "complete_answer",
+    "declarative_board"
+  ],
   "unscripted_callouts": 0,
+  "callout_policy": {
+    "max_spoken_extracted_callouts": 2,
+    "max_spoken_callout_chars": 12,
+    "reading_label_max_chars": 10
+  },
   "brush_palette": ["orange", "green", "blue", "red"],
   "definition_policy": {
     "default": "accumulate_in_board",
+    "board_capacity_recommended": 3,
     "board_capacity_max": 5,
     "max_new_per_slide": 1,
+    "split_original_max_chars": 100,
+    "split_original_excerpt_cap": 90,
+    "split_original_ideal_range": [40, 75],
+    "split_original_max_ellipses": 2,
+    "min_unshown_passage_han_chars": 25,
+    "min_fulltext_for_passage_floor": 45,
+    "capsule_categories": [
+      "古今异义",
+      "通假字",
+      "词类活用",
+      "使动用法",
+      "意动用法",
+      "一字多义"
+    ],
     "reset_on_new_passage": true,
     "reset_on_board_overflow": true,
     "require_word_board_coverage_when_present": true,
     "allow_spoken_explanations": true,
     "forbid_empty_split_definitions": true
   },
-  "notes_policy": {"required_except": ["cover", "section"]},
+  "notes_policy": {
+    "required_except": ["cover", "section"],
+    "expansion_ratio_max": 1.08,
+    "expansion_slack_chars": 20
+  },
+  "pacing_policy": {
+    "avg_spoken_chars_warn": 32.0,
+    "min_slides_for_avg_check": 12,
+    "study_wide_spoken_chars_warn": 42,
+    "study_wide_multi_sent_chars_warn": 34,
+    "study_split_spoken_chars_warn": 50,
+    "appreciation_spoken_chars_warn": 52,
+    "appreciation_multi_sent_chars_warn": 45,
+    "other_spoken_chars_warn": 45,
+    "l3_reading_typical_pages": [3, 5],
+    "l3_reading_focus_pages_warn": 6,
+    "l3_reading_focus_pages_error": 9,
+    "l3_reading_unlabeled_focus_error": 2,
+    "l3_normal_total_pages": [40, 55]
+  },
   "highlight_policy": {
     "page_types": ["reading", "appreciation", "study_wide"],
     "max_unapproved_coverage": 0.85,
+    "recommended_max_coverage": 0.50,
+    "max_colors_per_slide": 3,
+    "forbid_red_on_green_brush": true,
+    "default_brush_height_ratio": 1.25,
     "authorization": "exact_manuscript_highlight_marker",
     "reading_intro_clean": true,
     "appreciation_closing_clean": true,
@@ -29,14 +84,71 @@
   "continuity_policy": {
     "max_chrome_drift_pt": 1.0,
     "max_frame_drift_pt": 1.5,
+    "max_component_drift_pt": 1.0,
+    "max_table_drift_pt": 1.5,
     "lock_citation_to_frame": true,
     "lock_study_frames": true,
-    "lock_progressive_groups": true
+    "lock_progressive_groups": true,
+    "min_scroll_wood_roller_margin_pt": 72.0,
+    "max_body_vertical_imbalance_ratio": 2.6,
+    "max_body_vertical_imbalance_diff_pt": 45.0,
+    "min_body_vertical_slack_for_balance_pt": 60.0,
+    "capsule_safe_bottom_y": 406.0,
+    "capsule_below_space_after_pt": 30.0,
+    "min_below_capsule_gap_pt": 1.5,
+    "max_board_bottom_y": 485.0
+  },
+  "layout_policy": {
+    "style_presets": {
+      "lyric_airy": {
+        "fulltext": {"line_spacing_delta": 0.10, "body_width_delta": -24.0},
+        "study_wide": {"line_spacing_delta": 0.08},
+        "study_split": {"line_spacing_delta": 0.06},
+        "appreciation": {"line_spacing_delta": 0.08},
+        "summary": {"line_spacing_delta": 0.05}
+      },
+      "prose_balanced": {},
+      "long_compact": {
+        "fulltext": {"line_spacing_delta": -0.06, "body_width_delta": 0.0},
+        "study_wide": {"line_spacing_delta": -0.05},
+        "study_split": {"line_spacing_delta": -0.05},
+        "appreciation": {"line_spacing_delta": -0.05},
+        "summary": {"line_spacing_delta": -0.04}
+      }
+    },
+    "override_families": [
+      "global",
+      "fulltext",
+      "reading",
+      "study_split",
+      "study_wide",
+      "appreciation",
+      "summary"
+    ],
+    "override_bounds": {
+      "brush_height_ratio": [1.05, 1.35],
+      "font_size_delta": [-4.0, 4.0],
+      "line_spacing_delta": [-0.15, 0.25],
+      "body_y_offset": [-24.0, 24.0],
+      "body_width_delta": [-48.0, 48.0],
+      "cite_bottom_pad": [18.0, 56.0]
+    }
   },
   "pedagogy_policy": {
     "prompt_default_kind": "think",
+    "forbid_same_slide_prompt_answer": true,
     "summary_require_full_recovery": true,
     "warn_study_loop_thrash": true
+  },
+  "fidelity_policy": {
+    "require_lesson_citation_match_title": true,
+    "enforce_unplanned_callout_cap": true,
+    "max_unplanned_sec3_boards": 1,
+    "min_unplanned_grounding_ratio": 0.70,
+    "min_definition_meaning_grounding_ratio": 0.55,
+    "min_summary_takeaway_grounding_ratio": 0.65,
+    "min_theme_tag_grounding_ratio": 0.65,
+    "max_theme_tag_chars": 16
   },
   "red_lifecycle": {
     "accumulate_with_board": true,

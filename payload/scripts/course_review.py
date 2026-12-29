@@ -39,17 +39,59 @@ def _catalog_from_text(source, recording):
                  if len(row)==1 and '【' not in row[0] and re.search('[。！？]',row[0])]
     if not paras and '【全文展示页】' in raw:
         block = re.split(r'【环节(?:名称)?[：:]|\n#', raw.split('【全文展示页】', 1)[1], 1)[0]
-        paras = re.findall(r'【([^【】\n]+[。！？][^【】\n]*)】', block)
+        for match in re.findall(r'【([^【】]+[。！？][^【】]*)】', block):
+            paras.extend(line.strip() for line in match.splitlines() if line.strip())
     if not paras:
         paras = [m.strip() for m in re.findall(r'(?m)^[ \t]*\|([^|\n]+)\|[ \t]*$', raw)
                  if '【' not in m and re.search('[。！？]', m)]
     if not paras:
         paras = re.findall(r'【出示[「“]([^」”]+)[」”]】', raw)
+    quoted_show_re = re.compile(r'^(?:"([^"]+)"|“([^”]+)”|「([^」]+)」|『([^』]+)』)$')
+    show_cue_re = re.compile(r'【(?:出示|展示|呈现)[^】]*】')
+    if not paras:
+        after_show = False
+        for line in raw.splitlines():
+            st = line.strip()
+            if not st:
+                continue
+            if show_cue_re.search(st):
+                after_show = True
+                continue
+            if after_show:
+                mq = quoted_show_re.fullmatch(st)
+                if mq:
+                    inner = next(g for g in mq.groups() if g is not None).strip()
+                    if re.search(r'[。！？]', inner):
+                        paras.append(inner)
+                        continue
+                after_show = False
     if recording:
         spoken = _spoken_lines(recording.read_text(encoding='utf-8-sig'))
     else:
-        spoken = extract_transcript_spoken_text('\n'.join(
-            line for line in raw.splitlines() if not line.lstrip().startswith(('|', '>'))))
+        full_orig_norm = re.sub(r'\s+', '', ''.join(paras))
+        kept_lines = []
+        after_show = False
+        for line in raw.splitlines():
+            st = line.strip()
+            if st.startswith(('|', '>')):
+                continue
+            if not st:
+                kept_lines.append(line)
+                continue
+            if after_show:
+                mq = quoted_show_re.fullmatch(st)
+                if mq:
+                    inner = next(g for g in mq.groups() if g is not None).strip()
+                    inner_norm = re.sub(r'\s+', '', inner)
+                    if (full_orig_norm and len(inner_norm) >= 10 and inner_norm in full_orig_norm) or (
+                        not full_orig_norm and len(inner_norm) >= 15 and re.search(r'[。！？]', inner)
+                    ):
+                        continue
+                after_show = False
+            if show_cue_re.search(st):
+                after_show = True
+            kept_lines.append(line)
+        spoken = extract_transcript_spoken_text('\n'.join(kept_lines))
     sents = split_recording_sentences(spoken)
     if recording and not sents:
         raise ValueError('录音稿没有可核对的口播')

@@ -1,19 +1,20 @@
-# 整课规划与语义输入协议
+# 整课规划与语义输入协议（`actions.json`）
 
-## 一、完整 `actions.json` 可直接复制模板
+AI 只输出闭集语义动作 `actions.json`；切页、同板叠加、母版路由与连续性锁由 `lesson_compiler.py` 与 `render_lesson.py` 自动完成，禁止手写底层坐标或字号。**严禁杜撰逐字稿未提供的任何教学内容**（包括释义、提问、观点卡 `theme_tag`、花字、板书、表格、总结 `takeaway` 与口播 `notes`）。规则阈值单一真源见 [policy.json](../policy/policy.json)。
 
-AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐标或粘贴截图刷条）；切页、同板叠加状态机与母版路由由 `lesson_compiler.py` 确定性生成。
+## 一、完整 `actions.json` 模板
 
-顶层字段：`level`（`L1`/`L2`/`L3`）、`title`（**不加书名号**）、可选 `author`（如 `"东晋·陶渊明"`）、`book_citation`（首次全文页右下出处，如 `"——选自《五柳先生传》"`）、`lesson_citation`（语段研读绿框右下出处，默认 `"——选自《篇名》"`）、`third_section_title`（第三环节标题，取自逐字稿）、可选 `style_preset`（体裁排版起点：`lyric_airy` 短篇韵文小品 / `prose_balanced` 中篇传记记叙，默认 / `long_compact` 长篇史传）、可选 `pedagogy_plan`（动笔前教学逻辑预规划对象，透传至 `render_plan.json`）。
+顶层字段：`level`（`L1`/`L2`/`L3`）、`title`（**不加书名号**）、可选 `author`（如 `"东晋·陶渊明"`）、`book_citation`（首次全文页右下**书名出处**，取自逐字稿，如 `"——选自《陶渊明集》"`、`"——选自《樊川文集》"`）、`lesson_citation`（语段研读绿框右下**篇名出处**，必须写本课篇名 `"——选自《篇名》"`，默认由 `title` 自动生成且自动剥离 `（上）/（下）` 后缀，**严禁错填为书名，建议省略**）、`third_section_title`、可选 `style_preset`（`lyric_airy` / `prose_balanced` 默认 / `long_compact`）、可选 `pedagogy_plan`。
 
 ```json
 {
   "level": "L2",
   "title": "五柳先生传",
   "author": "东晋·陶渊明",
-  "book_citation": "——选自《五柳先生传》",
+  "book_citation": "——选自《陶渊明集》",
   "lesson_citation": "——选自《五柳先生传》",
   "third_section_title": "人物品读",
+  "style_preset": "prose_balanced",
   "actions": [
     {
       "id": "cover",
@@ -24,15 +25,10 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "id": "fulltext",
       "type": "fulltext",
       "title": "五柳先生传",
-      "text": "完整古文正文（多段时用 paragraphs 数组代替 text）",
+      "text": "完整古文正文（多段时用 paragraphs 数组）",
       "steps": [
-        {
-          "notes": "今天我们读《五柳先生传》，"
-        },
-        {
-          "title_note": "陶渊明给自己写的小传。",
-          "notes": "这是东晋的文学家陶渊明给自己写的小传。"
-        }
+        {"notes": "今天我们读《五柳先生传》，"},
+        {"title_note": "陶渊明给自己写的小传。", "notes": "这是晋代文学家陶渊明给自己写的小传。"}
       ]
     },
     {
@@ -51,16 +47,8 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
         "性嗜酒": "性嗜酒，家贫不能常得。",
         "爱写文章": "常著文章自娱，颇示己志。"
       },
-      "node_colors": {
-        "好读书": "blue",
-        "性嗜酒": "blue",
-        "爱写文章": "blue"
-      },
-      "node_notes": {
-        "好读书": "一是读书，",
-        "性嗜酒": "二是饮酒，",
-        "爱写文章": "三是写文章，"
-      }
+      "node_colors": {"好读书": "blue", "性嗜酒": "blue", "爱写文章": "blue"},
+      "node_notes": {"好读书": "一是读书，", "性嗜酒": "二是饮酒，", "爱写文章": "三是写文章，"}
     },
     {
       "id": "q1",
@@ -86,32 +74,20 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "id": "p1-words",
       "type": "study",
       "section": "语段研读",
-      "text": "先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。闲静少言，不慕荣利。",
-      "board_capacity": 4,
+      "text": "先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。",
+      "board_capacity": 3,
       "steps": [
         {
           "highlight": "先生不知何许人也，",
           "red": ["何许人"],
           "definitions": [{"word": "何许人", "meaning": "哪里人。"}],
-          "notes": "「何许人」是何处人或哪里人的意思；"
+          "notes": "「何许人」是哪里人的意思；"
         },
         {
           "highlight": "亦不详其姓字。",
           "red": ["详"],
           "definitions": [{"word": "详", "meaning": "清楚知道。"}],
           "notes": "「详」是清楚知道。"
-        },
-        {
-          "highlight": "因以为号焉。",
-          "red": ["因"],
-          "definitions": [{"word": "因", "meaning": "于是。"}],
-          "notes": "「因」是于是，"
-        },
-        {
-          "highlight": "因以为号焉。",
-          "red": ["以为"],
-          "definitions": [{"word": "以为", "meaning": "把……当作。"}],
-          "notes": "「以为」是把……当作。"
         }
       ]
     },
@@ -121,23 +97,8 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "section": "语段研读",
       "text": "先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。闲静少言，不慕荣利。",
       "steps": [
-        {
-          "highlight": "先生不知何许人也，亦不详其姓字。",
-          "notes": "这几句的意思是，先生不知道是什么地方的人，也不清楚他的姓和表字；"
-        },
-        {
-          "highlight": "宅边有五柳树，因以为号焉。",
-          "notes": "住宅旁边有五棵柳树，于是就把五柳当作号。"
-        },
-        {
-          "highlight": "闲静少言，不慕荣利。",
-          "notes": "最后这两句是全篇的总纲：「闲静少言，不慕荣利」"
-        },
-        {
-          "highlight": "闲静少言，不慕荣利。",
-          "focus_note": "超脱世俗、不慕名利的隐士形象。",
-          "notes": "直接塑造了陶渊明超脱世俗、不慕名利的隐士形象。"
-        }
+        {"highlight": "先生不知何许人也，亦不详其姓字。", "notes": "先生不知道是什么地方的人，也不清楚他的姓和表字；"},
+        {"highlight": "宅边有五柳树，因以为号焉。", "notes": "住宅旁边有五棵柳树，于是就把五柳当作号。"}
       ]
     },
     {
@@ -150,22 +111,14 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "id": "app-p1",
       "type": "appreciation",
       "section": "人物品读",
-      "text": "完整古文正文（与 fulltext 相同时自动复用无框卷轴，并固定保留篇名、作者与出处）",
+      "text": "完整古文正文（与 fulltext 相同时自动复用无框卷轴并锁死篇名/作者/出处）",
       "steps": [
+        {"theme_tag": {"text": "淡泊名利", "style": "point_tag"}, "notes": "一、淡泊名利。"},
         {
-          "theme_tag": {"text": "淡泊名利，安贫乐道", "style": "l2_blue"},
-          "notes": "一、淡泊名利，安贫乐道"
-        },
-        {
-          "theme_tag": {"text": "淡泊名利，安贫乐道", "style": "l2_blue"},
-          "marks": [{"text": "先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。", "color": "blue"}],
-          "notes": "文中提到「先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。」"
-        },
-        {
-          "theme_tag": {"text": "淡泊名利，安贫乐道", "style": "l2_blue"},
-          "marks": [{"text": "先生不知何许人也，亦不详其姓字。宅边有五柳树，因以为号焉。", "color": "blue"}],
-          "red": ["不知何许人也，亦不详其姓字"],
-          "notes": "这种不明确身世和姓名的做法，本身就透露出一种超脱世俗、不慕荣利的高洁品质。"
+          "theme_tag": {"text": "淡泊名利", "style": "point_tag"},
+          "marks": [{"text": "先生不知何许人也，亦不详其姓字。", "color": "blue"}],
+          "red": ["不知何许人也"],
+          "notes": "文中说“不知何许人也”，透露出不慕荣利的高洁。"
         }
       ]
     },
@@ -176,36 +129,12 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "show_lesson_title": true,
       "steps": [
         {
-          "board": {
-            "kind": "character",
-            "name": "五柳先生",
-            "slots": ["淡泊名利", "安贫乐道", "简朴率真", "不拘小节", "热爱阅读", "爱好饮酒"],
-            "rows_layout": [4, 2],
-            "visible_count": 1
-          },
-          "notes": "综上所述，《五柳先生传》中的五柳先生是一个淡泊名利"
+          "board": {"kind": "character", "name": "五柳先生", "slots": ["淡泊名利", "安贫乐道", "热爱阅读", "爱好饮酒"], "visible_count": 1},
+          "notes": "综上所述，五柳先生淡泊名利、"
         },
         {
-          "board": {
-            "kind": "character",
-            "name": "五柳先生",
-            "slots": ["淡泊名利", "安贫乐道", "简朴率真", "不拘小节", "热爱阅读", "爱好饮酒"],
-            "rows_layout": [4, 2],
-            "visible_count": 2
-          },
-          "notes": "安贫乐道"
-        },
-        {
-          "board": {
-            "kind": "character",
-            "name": "五柳先生",
-            "slots": ["淡泊名利", "安贫乐道", "简朴率真", "不拘小节", "热爱阅读", "爱好饮酒"],
-            "rows_layout": [4, 2],
-            "visible_count": 6,
-            "group_boxes": [{"row": 1, "color": "orange"}, {"row": 2, "color": "green"}],
-            "footer": "个人修养和生活态度统一"
-          },
-          "notes": "不仅体现了个人修养和生活态度的高度统一，"
+          "board": {"kind": "character", "name": "五柳先生", "slots": ["淡泊名利", "安贫乐道", "热爱阅读", "爱好饮酒"], "visible_count": 4, "footer": "修养与生活态度统一"},
+          "notes": "安贫乐道、热爱阅读、爱好饮酒，体现了修养与生活态度的统一。"
         }
       ]
     },
@@ -219,68 +148,50 @@ AI 仅输出闭集语义动作 `actions.json`（不得手写底层字号、坐�
       "id": "sum-1",
       "type": "summary",
       "section": "总结与收获",
-      "knowledge": [
-        "何许人：哪里人。",
-        "详：清楚知道。",
-        "因：于是。",
-        "以为：把……当作。"
-      ],
-      "takeaway": "五柳先生的人物形象：淡泊名利、安贫乐道、热爱阅读、爱好饮酒、简朴率真、不拘小节。",
+      "knowledge": ["何许人：哪里人。", "详：清楚知道。"],
+      "takeaway": "五柳先生的人物形象：淡泊名利、安贫乐道。",
       "notes": "（逐字稿总结与结课原话）"
     }
   ]
 }
 ```
 
-## 二、动作字段速查与硬规则
+## 二、动作类型与核心字段速查
 
 - **支持动作类型**：`opening`、`fulltext`、`reading_chain`、`reading`、`section`、`study`、`narration`、`prompt`、`appreciation`、`board`、`table`、`emphasis`、`summary`。
-- **细粒度视频分镜切页（51 份定稿基准：单页均值 ~22 字、中位数 ~18 字、约 40% 微切页 ≤15 字）**：
-  - 在 `fulltext`、`reading`、`narration`、`study`、`appreciation`、`board`、`table` 中优先使用 `"steps": [...]` 拆细画面节奏。
-  - **讲词严格一词一页**：`study` 的每个 `step` 只传入本页新讲的 **1 条** `definitions`（及对应 `red`），编译器默认在同板内自动向下叠加词义与左栏红字，并在达到 `board_capacity`（默认 5 条，可按语段设为 4 或 5，或某步设 `"reset_board": true`）时自动翻板清空重置。
-  - **宽板串讲按分句拆页**：`narration` 翻译长段时按分号 `；`、句号 `。` 拆成多步移动刷条；“引述总纲/照应原句”与“评价形象/作用”拆成两步。
-  - **第三环节按口播视线落点切留**：不预设固定三拍，按口播是否转移视线落点决定切页：① 抛分点/设问未指具体原句时留白挂 `theme_tag` 或切 `prompt`（无铺垫直接跳过）；② 指文中依据时刷亮原句，点第二处呼应或对比原句时切页追刷/换色；③ 顺承分析时，抠已刷句内具体词眼才切页 `red` 标红（或分步落刷），回扣前文追刷总纲句或挂短签，普通整体短评（连同上句 30～50 字）直接保留同页，严禁把普通解释口播塞进 `blue_dashed` 长句框；④ 归纳收束时按结构自主选 `character` 胶囊、`table` 对照表或 `moral`/`allusion` 道理卡（只要内容源于本课原稿口播，无需原稿显式写 `【表格】`/`【板书】` 字样）。
-  - **收束板防压字与微切**：全文 >120 字的无框品读页底部无留白，**严禁在 `appreciation` 页直接挂底部收束板**；须改用独立 `board`（可设 `show_lesson_title: true` 保留篇名与作者，`character` 支持 `slots` + `visible_count` 逐页弹出特质胶囊、`group_boxes` 虚线分组框、`footer` 底部点题）或 `table` 页逐项揭晓。
-- **全量收词与 `【出示】` 选段门禁**：
-  - 原稿有多处独立 `【出示「……」】` 时，严禁把相邻两段拼进同一块 `study` / `narration` 绿框。
-  - 原稿 `【词义板】`/`【词类活用板】` 等标记中的词条必须 100% 收录；同时语段研读口播中逐一明确解释词义的其他实词/虚词也应纳入 `study.definitions`（未在原稿出现的稿外词义严禁编造）。
-- **第三环节品读与新组件字段**：
-  - `appreciation` 默认刷条色已设为 **`blue`**（区别于第二环节 `orange`）；若显式指定 `color` 或每条 `mark.color`，以显式值为准。
-  - `appreciation` 支持 action 级 **`"accumulate_marks": true`**：同一 `theme_tag` 下跨步保留前文证据刷条，切换 `theme_tag` 时自动清空；单步可用 `"reset_marks": true` 清空重起，或 `"clear_marks": true` 彻底清刷。
-  - 无框全文品读页上，`theme_tag` 若直接传字符串或 `style: "viewpoint_dashed"`，渲染为固定右上角太阳虚线观点卡（默认槽位 `[550, 69, 318, 72]`，同环节按最长文案统一字号）。
-  - `board.kind: "badges"`（别名 `badge` / `circle_badges`）：无底框大圆形徽章序列，支持 `slots`、`visible_count`、`title`、`footer` 逐页弹出，全程锁死圆位与间距。
-  - `board.kind: "numbered_list"`（别名 `numbered` / `points_card`）：双层灰蓝虚线圆角卡 + 珊瑚红编号圆点（`#E07B67`）；`slots` / `items` 同时支持 `{"title": "盯得住。", "text": "“尔先学不瞬”"}`（红粗引词 + 正文，也兼容 `lead`/`keyword`/`label` 与 `desc`/`quote`/`body`）和纯字符串（自动按短冒号/句号拆分引词），支持 `visible_count` 渐进弹出与可选 `title`、`footer`，同组卡片尺寸与圆点坐标全程锁死。
-  - `table`：默认渲染为浅橄榄绿圆角外框（`#EDF4E3` 底 / `#B9C7A7` 边框）包裹纯白细线原生表（去斑马纹），表头 `#716937` 加粗、无底板时视觉居中于卷轴且避让右下松树。`highlight_row` / `highlight_rows` 对重点行叠加浅绿底纹并对关键列红粗强调；可用 `highlight_col`（1-based 整数或数组）显式指定高亮列（未传时两列取短列、三列及以上取中列短项）。
-  - `prompt_kind`：默认 `"think"` 渲染高对比双色“想一想”思考板（`item04`）；传 `"bar"` / `"question_bar"` 使用浅绿圆角提问横条（`item03`）；传 `"reading_task"` 使用“读一读：”朗读任务板（`item04`）。
-  - `board_group_id` 由 `lesson_compiler.py` 自动写入（无需手写），供 Two-Pass 预计算锁死同板词义字号、渐进胶囊/徽章/表格及渐进文本框布局。
-  - `summary` 上栏词条回收已升级为硬门禁（须 100% 覆盖 `study_split` 实讲词头）；仅极特殊情况才显式设 `"allow_partial_summary": true`。
-- **刷条配色灵活规则**：
-  - `marks` 支持 `{"text": "...", "color": "orange|green|blue|red"}`（或页级 `"color"`）。常规研读讲词默认 `orange`，第三环节品读默认 `blue`；遇到双人/正反对比、首尾照应回扣、功能维度切换、同句多义辨析或因果链递进时按本课逻辑灵活换色或同页双色。
-- **音画对位 4 条高频防错**：
-  1. 段首 `【高亮】` 按口播实际讲到该句时触发，前文概念承接句不提前错刷；
-  2. 概括性口播要连框对应的全部并列原句，不截半留半；
-  3. 提问句不提前框出答案句剧透；
-  4. 切分口播不把中文右引号 `”`/`」` 劈到下一页开头。
+- **`reading`（通读）**：同一屏严禁重复传 `paragraphs`/`text`（省略时直接克隆 `fulltext` 实现 0 跳行）；仅 L3 >300 字分页或 `……` 节录时传 `paragraphs` + `page_key`。L3 通读短概览用 `focus` 划 **3–5 个大块（每大块 1 页）**；**若通读口播较长（多句译讲/超过 ~90 字），停用 `focus` 静态虚线框，改用 `highlight`/`marks` 逐句高亮刷条，同段落的黄色 3D `label` 保持不变**。严禁把同一画面拆成多页只换备注，严禁逐句跳 10+ 虚线框，严禁无 `label` 裸框，`reading_intro: true` 只能放在首张 `reading` 页、严禁放末尾。
+- **`study` / `narration`（研读）**：
+  - 严禁合并两处独立 `【出示「……」】`。120–200 字长段放 `narration`（`study_wide`），进 `study`（`study_split`）须用 `……` 节选 1–2 句至 ≤90 字（理想 40–75，硬上限 100）。
+  - `study` 优先用 `steps`（每步 1 条 `definitions`），推荐 `board_capacity: 3`（长释义或带 `category` 胶囊满 3 条自动翻板并重置左 `red`，硬上限 5）。`reset_board: true` 可手动提前翻板。
+  - `definitions` 推荐对象：`{"word": "辇（niǎn）", "meaning": "乘辇车。", "category": "词类活用"}`。`category` 枚举：`古今异义`、`通假字`、`词类活用`、`使动用法`、`意动用法`、`一字多义`。
+  - `red` / `marks` / `highlight` 在原文有重字时必带 1-based `occurrence`（如 `{"text": "之", "occurrence": 2}`），跨句支持 `{"start": "...", "end": "...", "start_occ": 1}`。
+- **`prompt`（提问）**：纯单卡提问页；`prompt_kind` 可选 `"think"`（默认，浅绿撕纸想一想板）、`"reading_task"`（读一读）、`"bar"`（单行提问横条）；可选 `prompt_title`、`question`。**严禁传 `answer`（门禁直接拦截）**。
+- **`appreciation`（品读）**：默认 `color: "blue"`；支持 `accumulate_marks: true`（同 `theme_tag` 跨步保留刷条，切换 `theme_tag` 自动清空，单步可用 `reset_marks`/`clear_marks`）。`theme_tag` 传字符串或 `style: "point_tag"`/`"item36"` 渲染为素材库第 5 页 `id=10` 原生白底蓝框太阳点题板（`item36`，也可选第 9 页原生层级胶囊 `l1_orange_outline`/`l1_blue_outline` 等）。**严禁红字压绿刷条**；单页刷色 ≤3 色、覆盖 ≥85% 须原稿精确 `【高亮「完整原句」】`。全文 >120 字时禁挂底部板书，改切独立 `board`/`table`。
+- **`board` 与 `table`**：
+  - `board.kind: "character"`：`name`、`slots`、`visible_count`、`rows_layout`、`group_boxes`、`footer`；
+  - `board.kind: "badges"`：无底框大圆徽章，`slots`、`visible_count`、`title`、`footer`；
+  - `board.kind: "numbered_list"`：双层灰蓝虚线卡 + 珊瑚红圆点，`slots`（支持 `{"title": "盯得住。", "text": "“尔先学不瞬”"}` 或字符串）、`visible_count`、`title`、`footer`；
+  - 其余可选：`pin_moral`、`blue_dashed`、`moral`、`allusion`、`idiom`、`focus_note`。`show_lesson_title: true` 可保留顶部篇名与作者。
+  - `table`：`headers`、`rows`、`highlight_row` / `highlight_rows`（1-based 数据行）、`highlight_col`（1-based 列号或数组）；支持 `steps` 逐行渐进。
+- **`summary`**：`knowledge` 必须 100% 回收 `study_split` 实讲词头（默认硬门禁，特殊情况才传 `allow_partial_summary: true`）；支持可选 `columns`（1–3）与 `divider_x`。
 
-## 三、标准命令（含样页微调）
+## 三、标准 CLI 与 `layout_overrides.json`
 
 ```powershell
-# 1. 编译 actions.json -> render_plan.json + state_trace.json
+# 1. 编译与门禁
 python scripts/lesson_compiler.py "逐字稿.md" "actions.json" --plan "render_plan.json" --trace "state_trace.json"
-
-# 2. 渲染前门禁（有录音稿务必加 --recording）
 python scripts/harness_gate.py "render_plan.json" --transcript "逐字稿.md" --recording "录音稿.md"
 
-# 3a.（推荐）先渲染 5-7 张代表版式样页并输出疏密体检单（sample-metrics.json）与拼图，查看版面疏密与留白呼吸感
+# 2. 样页体检（5–7 张代表页 + *-metrics.json + 拼图）
 python scripts/render_lesson.py "render_plan.json" "sample.pptx" --sample-pages --style-preset prose_balanced --review-sheet "sample-review.jpg"
 powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "sample.pptx" "sample_png"
 
-# 3b. 结合样页实图与 sample-metrics.json 指标微调（可选），写 layout_overrides.json（同版式族全局生效，显式参数覆盖预设，不改文字和切页），再渲染整课
+# 3. 整课渲染（可选加 --layout-overrides）与导出 PNG
 python scripts/render_lesson.py "render_plan.json" "成品.pptx" --transcript "逐字稿.md" --recording "录音稿.md" --style-preset prose_balanced --layout-overrides "layout_overrides.json"
 powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "成品.pptx" "slides_png"
 ```
 
-可选 `layout_overrides.json` 白名单结构（全部字段均可省略，仅按视觉需要微调）：
+可选 `layout_overrides.json` 白名单（同版式族全局生效，所有字段可省）：
 
 ```json
 {
@@ -292,5 +203,3 @@ powershell -ExecutionPolicy Bypass -File scripts/render_powerpoint.ps1 "成品.p
   "summary": { "font_size_delta": 0, "line_spacing_delta": 0.0 }
 }
 ```
-
-> 注意：`render_powerpoint.ps1` 接收**位置参数** `"<pptx路径>" "<输出目录>"`；默认仅交付逐页 PNG，不生成 PDF。

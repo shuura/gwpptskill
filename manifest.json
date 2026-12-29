@@ -1,19 +1,19 @@
 {
   "skill": "classical-ppt-simple",
   "partial": true,
-  "version": "20261225-103113-c0bd98",
-  "tree_hash": "c0bd98112d08",
-  "generated_at": "2026-12-25T10:31:13+08:00",
+  "version": "20261230-005517-5097c3",
+  "tree_hash": "5097c3df42f3",
+  "generated_at": "2026-12-30T00:55:17+08:00",
   "file_count": 82,
-  "total_bytes": 4392993,
+  "total_bytes": 4612173,
   "files": {
     "SKILL.md": {
-      "size": 7174,
-      "sha256": "79f6fbc50c795e5b68cad64dfc473ee0febdbdf814352497a18c56715b87deed"
+      "size": 6009,
+      "sha256": "53e5bbbaae911253d39b75b233a2dfb947b455aaae8da73bb3c756d6c77d1c89"
     },
     "assets/小古文模板库/小古文模板素材.pptx": {
-      "size": 92739,
-      "sha256": "572f53a354610d937cc74d8836fe49fc0e68a0220983b936ed04e1f80577d15e"
+      "size": 89976,
+      "sha256": "f1ee516bdb1bfd266485f475d3f98c895caa7bc073af095a3a3b9bf56216b923"
     },
     "assets/小古文模板库/模板库.md": {
       "size": 4772,
@@ -176,76 +176,68 @@
       "sha256": "4e5f5f8af0bded2d96667e743c6434aed1b5dc016e1bebbc46df21fea9c0af53"
     },
     "policy/policy.json": {
-      "size": 1976,
-      "sha256": "68745bf1cdd9f530db6ad01c40aa0aef73dac24c49a0b966f9bbb21d040468a5"
+      "size": 5406,
+      "sha256": "8eadb7edb3d532c4edca4999906a67850b59857fb9a6b24c27ac93a20cfbb570"
     },
     "references/final-review.md": {
-      "size": 8571,
-      "sha256": "bc33a5cdbbbedaedd328fc30ad4877eb4ad9dc214b8aef3c1324001b7ccd56b1"
+      "size": 2571,
+      "sha256": "327c356fb9b1aa93999cedcc4b4897d320de9ffbe583165bff9dc4ce1d973f72"
     },
     "references/lesson-plan-schema.md": {
-      "size": 17334,
-      "sha256": "677d6e7afffbc95e644066cb861d104fd815c4dc4712af1df37eb99eae74ce8c"
-    },
-    "references/rules/01-opening-reading.md": {
-      "size": 4088,
-      "sha256": "9c64e06bfec221d8f40829a2a6fce15d186587e3a9a9fa423697c7b6a8d79078"
-    },
-    "references/rules/02-study.md": {
-      "size": 6556,
-      "sha256": "81bd7ef226e3bdcb03e568525076155a8b7e9ad5efc8b723fe06a6d63a16e327"
-    },
-    "references/rules/03-appreciation.md": {
-      "size": 7348,
-      "sha256": "2e4732f76e0205a145662394c7a17fe1e77d89a6e066d31e43a5dabf4511d878"
-    },
-    "references/rules/04-summary.md": {
-      "size": 2535,
-      "sha256": "6190fd85ad50aee9fd986a30345f37959b9cf43f57627a590b115b5acf8d606d"
-    },
-    "references/切页与状态切换原则.md": {
-      "size": 7738,
-      "sha256": "d4bfd525e058cd54617e6563504d1c47c1710bfe96e10dbd133d669cb741a2ed"
+      "size": 12434,
+      "sha256": "31119ac86ac493e407c1dc71d28df732c5f6638d7324ef303ce7c3944d5bc908"
     },
     "references/现行制作规范.md": {
-      "size": 15791,
-      "sha256": "7141433e9e152b3a606a5a9a261a0664cc7a6c07d1ffb0111f166ef611cce1ff"
+      "size": 9557,
+      "sha256": "09290849fcca805327023eff3a60aeb70ca6785f5c5cc2238209c73e80d0b777"
     },
     "scripts/auto_update.py": {
       "size": 17910,
       "sha256": "9ab76b7c39136afa861f2feed109aee33ce39569172d64b9c17b444c53c3404e"
+    },
+    "scripts/board_components.py": {
+      "size": 97285,
+      "sha256": "d5c2a62b1619c92597cf66034115a4033789b3f6cefda58aa23cd2e34d66ea5a"
     },
     "scripts/calibrate_brush.py": {
       "size": 10933,
       "sha256": "81c583ec4e9b39056d4bcd08e637ca250e4e24bfc681c1b071cff3dd13ab8819"
     },
     "scripts/com_geometry_audit.py": {
-      "size": 30425,
-      "sha256": "0b6b636f29011d368a7b2a47b75e8e670804390c56d45eae392052574b4f873a"
+      "size": 42511,
+      "sha256": "64f0284d90c07b443ddedddf0c3a5a0500f20fcbd4652f05e2b0d35199b58284"
+    },
+    "scripts/com_metrics.py": {
+      "size": 16418,
+      "sha256": "e0fdb5abf3dbfaa4369116ce340dd6faadfe67df016fe4deb2c3c7b519c0517a"
     },
     "scripts/component_review.py": {
       "size": 5175,
       "sha256": "39b38b6cb01b383345ea148d0431f26e1ea842d044fde5f13f40e4aebbfd18b9"
     },
     "scripts/course_review.py": {
-      "size": 8518,
-      "sha256": "6a3b62648f9f7e1b41d2b77dfdc4fc41bc25cd41c3a300438d620e1e9c00b42e"
+      "size": 10334,
+      "sha256": "7e98a4d750623ebb3080f0f0f16dafd6329201140c5560016fbf1adafc5edf74"
     },
     "scripts/final_review.py": {
-      "size": 28040,
-      "sha256": "65f1bf625efa3bf41d66734f5bef9b5df67bdd7f48e7590532fbab195de17670"
+      "size": 30916,
+      "sha256": "791c8d4334994c3f40db803b4fed4fc7ebb81c01dc760f4312424793289e7632"
     },
     "scripts/harness_gate.py": {
-      "size": 57427,
-      "sha256": "8279490f67c0fbafda0030139b25e7885434df31ae00f40665a6814c4df5f280"
+      "size": 71928,
+      "sha256": "d84cb74468060feb8fe60e794a1397cc7ea352bdf860c8458ab4bf7e14d85be1"
+    },
+    "scripts/layout_solver.py": {
+      "size": 33741,
+      "sha256": "4e7e1333b21d237bde7607384fe8eab5b41ab9177900a9b5d6711ebcbe77ff03"
     },
     "scripts/lesson_compiler.py": {
-      "size": 16483,
-      "sha256": "d1147ab3c44d36cd43bbfc0e2910c124ea6288782bd2d6295b4128aa5aeae704"
+      "size": 20382,
+      "sha256": "02a3cd21e74c5d21a8d898d56f69e634f9a56ab130e1f258e2d40b7bce8a0173"
     },
     "scripts/lesson_policy.py": {
-      "size": 17199,
-      "sha256": "d1d0f76f09d8edad88ca02ef1743ed1ef5cfe4b2ce104d4e24507920112bdb96"
+      "size": 33390,
+      "sha256": "44e9e87b76a316c9ec478e48f1d6eb1eb277d738a6c4f8124b496b45d569fc4f"
     },
     "scripts/lesson_source.py": {
       "size": 19947,
@@ -276,8 +268,8 @@
       "sha256": "0b4b152069b4ad5a0fa3273da027806486247b8f5313f9c5230900cde3368850"
     },
     "scripts/render_lesson.py": {
-      "size": 270659,
-      "sha256": "85508fa7663e164d8d64daed02333936a1077075c92e1d64c310a1e6f68c92b8"
+      "size": 182813,
+      "sha256": "a85b48fc20d489d44ab08dcb2f304a1facd1d359a037818e34162f109bce9f97"
     },
     "scripts/render_powerpoint.ps1": {
       "size": 1539,
@@ -296,16 +288,24 @@
       "sha256": "8f1b3eda5b6d454bfc0ac1d99902bbbdeddb4065cff6983c51856104993da51f"
     },
     "scripts/study_group.py": {
-      "size": 27300,
-      "sha256": "daf409121bc09996991d517091002d85ebb733fb70cdb74c58b2b4419e3835ac"
+      "size": 32283,
+      "sha256": "8c0fa0b390fc99b96d418238ccf64bb2991c24e728cb67b0195cebb896850528"
+    },
+    "tests/com_regression.py": {
+      "size": 33525,
+      "sha256": "55c3c3a7aed90065d5479406ec0c5b00a903e9c90f6b8076a2e239aaba71ff45"
     },
     "tests/fixtures/he_actions.json": {
       "size": 1127,
       "sha256": "a95161a9004076dbd8f44b66fdc6365ad23667d4e7c1f95e59c5c6298e6ac10e"
     },
+    "tests/test_architecture_refactor.py": {
+      "size": 51337,
+      "sha256": "e75b469292251c596756e8fc3d1274cff6f5aaf432224d8a1ab4f3b5d5c47971"
+    },
     "tests/test_continuity_and_pedagogy.py": {
-      "size": 30381,
-      "sha256": "9f8cd12e09a9e4ba5954837294bc71a4597c8ef04db0e6cbec4c5a4f11ec87b7"
+      "size": 94253,
+      "sha256": "ece293342a00233ce9ce97024d4e708bdefbb838cd32f41d0bfe0a3d1af2ef3a"
     },
     "tests/test_final_review.py": {
       "size": 4725,
@@ -316,12 +316,12 @@
       "sha256": "7e187aae7904bf4dabebaf0cd0d3e9559d64b181546574eb1b570ea070bdf0bb"
     },
     "tests/test_lesson_regressions.py": {
-      "size": 16868,
-      "sha256": "502caf5ad32baa7e546c29c7428eea49eb9d973278783014f2c181a0f5e4839f"
+      "size": 17171,
+      "sha256": "fc491fee0db92d043fcabb4ad4e557121e597774189ad789ff240a25ed988a5e"
     },
     "tests/test_required_fixes.py": {
-      "size": 44028,
-      "sha256": "cbc8de3b6edd2928234bba07b960cf24465c55769b8bb2a3a0bcf4a2804b4680"
+      "size": 44118,
+      "sha256": "5cf6f17a8d0c5440bc62435a31aec6c8f4921f71d467e90aa88cb3f689eb6115"
     },
     "关闭后台自动更新.bat": {
       "size": 194,

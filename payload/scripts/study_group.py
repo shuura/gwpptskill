@@ -43,6 +43,142 @@ def normalize_pinyin_parens(text):
     return PINYIN_PAREN_RE.sub(_repl, text)
 
 
+_CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
+_URL_MASK_RE = re.compile(r'(?:https?|file)://\S+', re.IGNORECASE)
+_PINYIN_APOSTROPHE_RE = re.compile(
+    r"(?<=[a-zA-ZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ])'(?=[a-zA-ZāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüÜ])"
+)
+_CJK_SINGLE_DOT_RE = re.compile(r'(?<=[\u4e00-\u9fff”’」』）])\.(?!\.)')
+_OPEN_QUOTE_PREV = set('：，；、（《「『— \t\u3000')
+_SIMPLE_ASCII_PUNCT_MAP = {
+    ';': '；',
+    '?': '？',
+    '!': '！',
+    '(': '（',
+    ')': '）',
+}
+_VISIBLE_SKIP_KEYS = frozenset({
+    'id', 'action_ids', 'rule_ids', 'master_id', 'board_group_id', 'type', 'level',
+    'style', 'style_preset', 'kind', 'prompt_kind', 'color', 'mode', 'pos', 'padding',
+    'emphasis_kind', 'occurrence', 'start_occ', 'visible_count', 'board_capacity',
+    'priority', 'notes', 'pedagogy_plan', 'highlight_col', 'highlight_row',
+    'highlight_rows', 'pinyin',
+})
+
+
+def _replace_ascii_quotes_para(para, target, open_q, close_q):
+    if target not in para:
+        return para
+    out = []
+    in_q = False
+    for idx, ch in enumerate(para):
+        if ch != target:
+            out.append(ch)
+            continue
+        if in_q:
+            out.append(close_q)
+            in_q = False
+        elif idx == 0 or para[idx - 1] in _OPEN_QUOTE_PREV:
+            out.append(open_q)
+            in_q = True
+        else:
+            out.append(close_q)
+    return ''.join(out)
+
+
+def _is_digit_flanked(text, idx):
+    return idx > 0 and idx + 1 < len(text) and text[idx - 1].isdigit() and text[idx + 1].isdigit()
+
+
+def _is_letter_flanked(text, idx):
+    if idx <= 0 or idx + 1 >= len(text):
+        return False
+    p, nxt = text[idx - 1], text[idx + 1]
+    return (p.isascii() and p.isalpha() or p in PINYIN_TONE_CHARS or p in 'üÜ') and (
+        nxt.isascii() and nxt.isalpha() or nxt in PINYIN_TONE_CHARS or nxt in 'üÜ'
+    )
+
+
+def normalize_chinese_punctuation(text):
+    """Convert ASCII punctuation inside CJK-bearing text to Chinese fullwidth punctuation.
+
+    Preserves URLs, decimals (1.5), thousand separators (1,000), times (12:30),
+    ellipses (...), and letter-flanked apostrophes (xī'ān / don't).
+    """
+    if not isinstance(text, str) or not text or not _CJK_CHAR_RE.search(text):
+        return text
+    urls = []
+    def _mask_url(m):
+        urls.append(m.group(0))
+        return f'\ue000{len(urls) - 1}\ue001'
+    s = _URL_MASK_RE.sub(_mask_url, text)
+    s = re.sub(r',', lambda m: ',' if _is_digit_flanked(s, m.start()) else '，', s)
+    s = re.sub(r':', lambda m: ':' if _is_digit_flanked(s, m.start()) else '：', s)
+    for asc, cjk in _SIMPLE_ASCII_PUNCT_MAP.items():
+        s = s.replace(asc, cjk)
+    s = _CJK_SINGLE_DOT_RE.sub('。', s)
+
+    parts = re.split(r'([\r\n]+)', s)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        seg = _replace_ascii_quotes_para(seg, '"', '“', '”')
+        if "'" in seg:
+            apos = []
+            def _mask_apos(m):
+                apos.append(m.group(0))
+                return f'\ue002{len(apos) - 1}\ue003'
+            seg = _PINYIN_APOSTROPHE_RE.sub(_mask_apos, seg)
+            seg = _replace_ascii_quotes_para(seg, "'", '‘', '’')
+            for ai, val in enumerate(apos):
+                seg = seg.replace(f'\ue002{ai}\ue003', val)
+        parts[i] = seg
+    s = ''.join(parts)
+    for ui, val in enumerate(urls):
+        s = s.replace(f'\ue000{ui}\ue001', val)
+    return s
+
+
+def find_ascii_punctuation_errors(text):
+    """Return deduplicated list of disallowed ASCII punctuation chars in CJK-bearing text."""
+    if not isinstance(text, str) or not text or not _CJK_CHAR_RE.search(text):
+        return []
+    s = _URL_MASK_RE.sub('', text)
+    bad = []
+    seen = set()
+    def _record(ch):
+        if ch not in seen:
+            seen.add(ch)
+            bad.append(ch)
+    for idx, ch in enumerate(s):
+        if ch == '"' or ch in _SIMPLE_ASCII_PUNCT_MAP:
+            _record(ch)
+        elif ch in (',', ':'):
+            if not _is_digit_flanked(s, idx):
+                _record(ch)
+        elif ch == "'":
+            if not _is_letter_flanked(s, idx):
+                _record(ch)
+        elif ch == '.':
+            if idx > 0 and s[idx - 1] in '”’」』）' or (idx > 0 and '\u4e00' <= s[idx - 1] <= '\u9fff'):
+                if not (idx + 1 < len(s) and s[idx + 1] == '.'):
+                    _record(ch)
+    return bad
+
+
+def normalize_slide_visible_text(obj, *, skip_keys=_VISIBLE_SKIP_KEYS):
+    """Recursively normalize Chinese punctuation on visible slide/plan fields."""
+    if isinstance(obj, str):
+        return normalize_chinese_punctuation(obj)
+    if isinstance(obj, list):
+        return [normalize_slide_visible_text(item, skip_keys=skip_keys) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            k: (v if k in skip_keys else normalize_slide_visible_text(v, skip_keys=skip_keys))
+            for k, v in obj.items()
+        }
+    return obj
+
+
 def apply_pinyin_fonts(sh, *, base_font=None):
     """Apply PINYIN_FONT to pinyin spans and swap e-series vowels to PINYIN_E_FONT."""
     try:

@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse, json, re
 from pathlib import Path
 from prototype_registry import capacity_profile, select_prototype
-from lesson_policy import POLICY, body_text, compact, content_errors, definition_headword
+from lesson_policy import POLICY, body_text, compact, content_errors, default_lesson_citation, definition_headword
+from study_group import normalize_chinese_punctuation, normalize_slide_visible_text
 
 def load_actions(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -196,18 +197,93 @@ def compile_plan(source: str, actions: dict) -> tuple[dict, dict]:
             if action.get('type') == 'appreciation' and fulltext and compact(body_text(action)) == compact(fulltext) and not action.get('require_green_frame'):
                 action = {**action, 'reuse_fulltext': True}
             _append(action, level, slides, trace, state)
+    valid_presets = tuple(POLICY['layout_policy']['style_presets'].keys())
     style_preset = actions.get("style_preset")
-    if style_preset is not None and style_preset not in ("lyric_airy", "prose_balanced", "long_compact"):
-        raise ValueError(f"不支持的体裁预设 style_preset：{style_preset}（可选：lyric_airy / prose_balanced / long_compact）")
-    plan = {"level": level, "title": title, "author": actions.get("author", ""), "book_citation": actions.get("book_citation", ""), "lesson_citation": actions.get("lesson_citation", f"——选自《{title}》"), "third_section_title": actions.get("third_section_title", "品读"), "slides": slides}
+    if style_preset is not None and style_preset not in valid_presets:
+        raise ValueError(f"不支持的体裁预设 style_preset：{style_preset}（可选：{' / '.join(valid_presets)}）")
+    plan = {
+        "level": level,
+        "title": title,
+        "author": actions.get("author", ""),
+        "book_citation": actions.get("book_citation", ""),
+        "lesson_citation": actions.get("lesson_citation") or default_lesson_citation(title),
+        "third_section_title": actions.get("third_section_title", "品读"),
+        "slides": slides,
+    }
     if style_preset:
         plan["style_preset"] = style_preset
     if isinstance(actions.get("pedagogy_plan"), dict):
         plan["pedagogy_plan"] = actions["pedagogy_plan"]
+    for _tk in ("title", "author", "book_citation", "lesson_citation", "third_section_title"):
+        if isinstance(plan.get(_tk), str):
+            plan[_tk] = normalize_chinese_punctuation(plan[_tk])
+    plan["slides"] = [normalize_slide_visible_text(sl) for sl in plan["slides"]]
     errors = content_errors(plan, source)
     if errors:
         raise ValueError('\n'.join(errors))
     return plan, {"schema_version": 1, "pages": trace}
+
+def _infer_study_highlight(original: str, item: dict) -> str | None:
+    """Derive a clean clause/sentence highlight containing the latest target word when study_split omitted highlight."""
+    text = str(original or '').strip()
+    if not text:
+        return None
+    # Prefer the latest newly introduced word (last red item or last definition headword)
+    candidates: list[str] = []
+    reds = item.get('red') or []
+    if reds:
+        last_r = reds[-1]
+        rtxt = last_r.get('text', '') if isinstance(last_r, dict) else str(last_r)
+        if rtxt.strip():
+            candidates.append(rtxt.strip())
+    defs = item.get('definitions') or []
+    if defs:
+        hw = definition_headword(defs[-1])
+        if hw:
+            candidates.append(hw)
+    target = next((c for c in candidates if c and c in text), None)
+    if not target:
+        return None
+    # Locate occurrence (respect explicit occurrence on dict red if given)
+    occ = 1
+    if reds and isinstance(reds[-1], dict) and reds[-1].get('occurrence'):
+        try:
+            occ = max(1, int(reds[-1]['occurrence']))
+        except Exception:
+            occ = 1
+    pos = -1
+    start_search = 0
+    for _ in range(occ):
+        pos = text.find(target, start_search)
+        if pos < 0:
+            break
+        start_search = pos + 1
+    if pos < 0:
+        return None
+    # First split by major sentence boundaries (。！？；\n)
+    major_parts = [m.span() for m in re.finditer(r'[^。！？；\r\n]+[。！？；]?', text)]
+    sent_span = next(((a, b) for a, b in major_parts if a <= pos < b), (0, len(text)))
+    sent = text[sent_span[0]:sent_span[1]].strip()
+    if sent and len(sent) <= 30 and text.count(sent) == 1:
+        return sent
+    # If the major sentence is long (>30 chars), narrow to clause(s) around the target word
+    sub_parts = [m.span() for m in re.finditer(r'[^，。！？；：、\r\n]+[，。！？；：、]?', text[sent_span[0]:sent_span[1]])]
+    rel_pos = pos - sent_span[0]
+    sub_idx = next((i for i, (a, b) in enumerate(sub_parts) if a <= rel_pos < b), None)
+    if sub_idx is not None:
+        a, b = sub_parts[sub_idx]
+        clause = text[sent_span[0] + a : sent_span[0] + b].strip()
+        # Avoid tiny 2-4 char orphan stubs by pairing with an adjacent clause when short
+        if len(clause) <= 5 and sub_idx + 1 < len(sub_parts):
+            clause = text[sent_span[0] + a : sent_span[0] + sub_parts[sub_idx + 1][1]].strip()
+        elif len(clause) <= 5 and sub_idx > 0:
+            clause = text[sent_span[0] + sub_parts[sub_idx - 1][0] : sent_span[0] + b].strip()
+        if clause and text.count(clause) == 1:
+            return clause
+    if sent and text.count(sent) == 1:
+        return sent
+    return None
+
 
 def _append(action, level, slides, trace, state):
     mapping = {"opening":"cover", "fulltext":"fulltext", "reading":"reading", "section":"section", "study":"study_split", "narration":"study_wide", "prompt":"prompt", "appreciation":"appreciation", "board":"board", "table":"table", "summary":"summary", "emphasis":"board"}
@@ -229,6 +305,15 @@ def _append(action, level, slides, trace, state):
         spec.setdefault('original', action['text'])
     if kind == 'study':
         spec['definitions'] = [_format_def(definition) for definition in defs]
+        if spec['definitions'] and not spec.get('syntax') and not spec.get('highlight') and not spec.get('marks'):
+            inferred_hl = _infer_study_highlight(spec.get('original', ''), spec)
+            if inferred_hl:
+                spec['highlight'] = inferred_hl
+            else:
+                raise ValueError(
+                    f"study 动作「{action.get('id', f'a{len(slides)+1:02d}')}」缺少左侧原文高亮刷条（highlight/marks），"
+                    f"且无法唯一自动定位当前讲词所在分句，请显式填写 highlight"
+                )
     if kind == "emphasis": spec["emphasis_kind"] = "EXPLICIT_TERM_EMPHASIS"
     slides.append(spec)
     trace.append({"page":len(slides), "action_ids":action.get("action_ids", [action.get("id", f"a{len(slides):02d}")]), "visible_definition_ids":list(state["visible_definition_ids"]), "active_red_refs":list(state["active_red_refs"]), "rule_ids":action.get("rule_ids", []), "master_id":proto.master_id})

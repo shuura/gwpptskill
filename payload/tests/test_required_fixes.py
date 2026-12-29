@@ -660,7 +660,8 @@ class GeometryAndBrushTests(unittest.TestCase):
         self.assertGreater(airy['fulltext']['line_spacing_delta'], 0)
         self.assertLess(airy['fulltext']['body_width_delta'], 0)
         self.assertLess(compact['fulltext']['line_spacing_delta'], 0)
-        self.assertGreater(compact['fulltext']['body_width_delta'], 0)
+        # L3 long scroll text must not graze the right wooden roller (阿房宫赋 audit)
+        self.assertEqual(compact['fulltext']['body_width_delta'], 0.0)
 
         # Explicit overrides win per key while keeping other preset keys intact
         merged = resolve_layout_overrides(
@@ -669,7 +670,7 @@ class GeometryAndBrushTests(unittest.TestCase):
         )
         self.assertEqual(merged['fulltext']['line_spacing_delta'], 0.15)
         self.assertEqual(merged['fulltext']['font_size_delta'], 1.0)
-        self.assertEqual(merged['fulltext']['body_width_delta'], 32.0)
+        self.assertEqual(merged['fulltext']['body_width_delta'], 0.0)
 
         with self.assertRaisesRegex(ValueError, 'style_preset'):
             resolve_layout_overrides({}, 'unknown_preset')

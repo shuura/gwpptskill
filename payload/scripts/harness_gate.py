@@ -16,7 +16,20 @@ import html
 import json
 import re
 import sys
-from lesson_policy import POLICY, _has_multi_clause_notes, authorized_headwords, content_errors, definition_headword
+from lesson_policy import (
+    POLICY,
+    _has_multi_clause_notes,
+    authorized_headwords,
+    body_text,
+    compact,
+    content_errors,
+    definition_headword,
+    norm_cjk,
+    norm_ws,
+    passage_and_density_warnings,
+    spoken_char_count,
+)
+from study_group import normalize_chinese_punctuation
 
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？；])')
 CLAUSE_SPLIT_RE = re.compile(r'[，。；！？、：—\-\n\r]+')
@@ -56,27 +69,9 @@ _GENERIC_FILLER_TOKENS = {
 }
 
 
-def norm_ws(text: str) -> str:
-    return re.sub(r'\s+', '', text or '')
-
-
 def strip_pinyin_parens(text: str) -> str:
     """Strip voice-actor pronunciation hints like （kuài） / (shuò) when comparing loose text."""
     return PINYIN_PAREN_RE.sub('', text or '')
-
-
-def norm_cjk(text: str) -> str:
-    """Keep only CJK + ASCII alphanumerics after stripping 【】 and pinyin parens."""
-    s = (text or '').replace('\u200b', '')
-    s = MARKER_RE.sub('', s)
-    s = strip_pinyin_parens(s)
-    return ''.join(CJK_ALNUM_RE.findall(s))
-
-
-def spoken_char_count(text: str) -> int:
-    """Count effective spoken characters (excluding whitespace and pronunciation parens)."""
-    cleaned = MARKER_RE.sub('', strip_pinyin_parens((text or '').replace('\u200b', '')))
-    return len(norm_ws(cleaned))
 
 
 VISUAL_FINGERPRINT_KEYS = (
@@ -85,7 +80,7 @@ VISUAL_FINGERPRINT_KEYS = (
     'definitions', 'pinyin', 'syntax', 'translation', 'inline_notes',
     'callout', 'callouts', 'label', 'theme_tag', 'board', 'sequence_cards',
     'table', 'headers', 'rows', 'highlight_row', 'highlight_rows',
-    'prompt_kind', 'prompt_title', 'question', 'answer',
+    'prompt_kind', 'prompt_title', 'question',
     'knowledge', 'takeaway', 'lower_label', 'title_note', 'focus_note',
     'hide_title', 'reserve_bottom', 'header', 'highlight_citation', 'show_lesson_title',
 )
@@ -362,6 +357,24 @@ def _text_grounded_in(candidate: str, reference_cjk: str, min_ratio: float = 0.5
     return total_chars > 0 and (matched_chars / total_chars) >= min_ratio
 
 
+def _theme_tag_grounded(tag: str, reference_cjk: str, min_ratio: float = 0.65) -> bool:
+    """Check whether a concise theme_tag (including compound tags like '铺排与夸张' / '文章主旨') is grounded."""
+    if _text_grounded_in(tag, reference_cjk, min_ratio=min_ratio):
+        return True
+    # Split compound tags joined by connectors (与/和/及/跟/、/·) so each conceptual piece is checked
+    parts = [p.strip() for p in re.split(r'[与和及跟、·\s/+＋]+', tag or '') if norm_cjk(p)]
+    if len(parts) >= 2:
+        total = sum(len(norm_cjk(p)) for p in parts)
+        matched = sum(len(norm_cjk(p)) for p in parts if _text_grounded_in(p, reference_cjk, min_ratio=min_ratio))
+        if total > 0 and (matched / total) >= min_ratio:
+            return True
+    # For 4-char composite labels (e.g. '文章主旨' = '文章' + '主旨'), check clean 2-char halves
+    c = norm_cjk(tag)
+    if len(c) == 4 and c[:2] in reference_cjk and c[2:] in reference_cjk:
+        return True
+    return False
+
+
 def _prompt_grounded(text: str, pool: str) -> bool:
     # A genuine opening clause must not mask a fabricated question or answer after it.
     text = re.sub(r'[【】〔〕\[\]]', '', text)
@@ -469,7 +482,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
     ref_label = '录音稿' if has_rec else '逐字稿'
     if has_rec or has_tr:
         ref_cjk = norm_cjk(ref_spoken_text)
-        # 2a. Forward coverage check (recording sentences must not be silently dropped)
+        # 2a. Forward coverage check (recording or standalone-transcript sentences must not be silently dropped)
         if has_rec:
             rec_sents = split_recording_sentences(rec_text)
             excluded_sents = {
@@ -493,6 +506,47 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 errors.append(f'录音稿有 {len(missing)} 句话无声丢失（既未进备注也未在 disposition.excluded_sentences 说明理由）：')
                 for m in missing[:8]:
                     errors.append(f'  - 缺失句：{m[:60]}')
+        elif has_tr:
+            is_lesson_plan = any(sl.get('type') in ('cover', 'fulltext', 'summary') for sl in slides) or len(slides) >= 4
+            if is_lesson_plan:
+                tr_non_table = '\n'.join(
+                    ln for ln in tr_spoken.splitlines()
+                    if not (ln.strip().startswith('|') and ln.strip().endswith('|'))
+                )
+                tr_sents = split_recording_sentences(tr_non_table)
+                screen_orig_cjk = '|'.join(
+                    norm_cjk(body_text(sl))
+                    for sl in slides
+                    if sl.get('type') in ('fulltext', 'reading', 'study_wide', 'study_split', 'appreciation') and body_text(sl)
+                )
+                excluded_sents = {}
+                excluded_cjk = {}
+                for item in disposition.get('excluded_sentences', []):
+                    raw_ex = item['text'] if isinstance(item, dict) else item
+                    reason = item.get('reason', '') if isinstance(item, dict) else ''
+                    excluded_sents[norm_ws(raw_ex)] = reason
+                    excluded_cjk[norm_cjk(raw_ex)] = reason
+                missing = []
+                for s in tr_sents:
+                    sn = norm_ws(s)
+                    sn_loose = norm_ws(strip_pinyin_parens(s))
+                    sn_cjk = norm_cjk(s)
+                    if len(sn_cjk) < 2:
+                        continue
+                    if sn in concat_notes_norm or sn_loose in concat_notes_loose or sn_cjk in concat_notes_cjk:
+                        continue
+                    if screen_orig_cjk and sn_cjk in screen_orig_cjk:
+                        continue
+                    if sn in excluded_sents or sn_loose in excluded_sents or sn_cjk in excluded_cjk:
+                        reason = excluded_sents.get(sn) or excluded_sents.get(sn_loose) or excluded_cjk.get(sn_cjk)
+                        if not reason:
+                            errors.append(f'逐字稿排除句未填写理由：{s[:36]}')
+                        continue
+                    missing.append(s)
+                if missing:
+                    errors.append(f'逐字稿有 {len(missing)} 句口播无声丢失（既未进备注也未在 disposition.excluded_sentences 说明理由）：')
+                    for m in missing[:8]:
+                        errors.append(f'  - 缺失句：{m[:60]}')
 
         # 2b. Reverse anti-fabrication check (NO invented / paraphrased speaker notes!)
         # Combine recording + transcript spoken text as allowed verbatim pool when both are given
@@ -510,34 +564,56 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
             for idx, stype, bad_clauses in fab_notes[:8]:
                 errors.append(f'  - P{idx:02d} ({stype}) 稿外备注：{" / ".join(bad_clauses[:3])[:80]}')
 
-        if has_rec and len(ref_cjk) >= 40 and len(concat_notes_cjk) > int(len(ref_cjk) * 1.08) + 20:
+        notes_pol = POLICY['notes_policy']
+        exp_ratio = float(notes_pol['expansion_ratio_max'])
+        exp_slack = int(notes_pol['expansion_slack_chars'])
+        if has_rec and len(ref_cjk) >= 40 and len(concat_notes_cjk) > int(len(ref_cjk) * exp_ratio) + exp_slack:
             errors.append(
                 f'整课备注总字数（{len(concat_notes_cjk)} 字）明显超过录音稿（{len(ref_cjk)} 字），疑似重复粘贴或擅自扩写口播'
             )
 
         # Gentle pacing reminder ONLY — encourage fine-grained video storyboard cuts without forcing artificial splits
+        pac_pol = POLICY['pacing_policy']
+        app_warn = int(pac_pol['appreciation_spoken_chars_warn'])
+        app_multi_warn = int(pac_pol.get('appreciation_multi_sent_chars_warn', 45))
+        split_warn = int(pac_pol['study_split_spoken_chars_warn'])
+        wide_warn = int(pac_pol['study_wide_spoken_chars_warn'])
+        wide_multi_warn = int(pac_pol.get('study_wide_multi_sent_chars_warn', 34))
+        other_warn = int(pac_pol['other_spoken_chars_warn'])
+        min_avg_slides = int(pac_pol.get('min_slides_for_avg_check', 12))
+        avg_warn = float(pac_pol['avg_spoken_chars_warn'])
         content_lens = []
         for idx, sl in enumerate(slides, 1):
             stype = sl.get('type')
             notes_txt = sl.get('notes', '') or ''
             slen = spoken_char_count(notes_txt)
-            if stype not in ('cover', 'section') and slen > 0:
+            if stype not in notes_pol['required_except'] and slen > 0:
                 content_lens.append(slen)
             if stype not in ('cover', 'fulltext', 'summary', 'section') and not sl.get('merge_reason'):
                 n_sents = len(split_recording_sentences(notes_txt))
-                if stype == 'appreciation' and (slen > 52 or (n_sents >= 3 and slen > 45)):
+                if stype == 'appreciation' and (slen > app_warn or (n_sents >= 3 and slen > app_multi_warn)):
                     warnings.append(
                         f'P{idx:02d} (appreciation) 单页口播 {slen} 字（{n_sents} 句）：请检查口播中间是否有视线落点切换（如追刷第二处原句、抠句内词眼标红、或转入收束）；若属同一原句的顺承短评可保留同页，切勿为拆页把解释口播塞进泛用框'
                     )
-                elif stype == 'study_split' and n_sents >= 2 and slen > 50:
+                elif stype == 'study_split' and n_sents >= 2 and slen > split_warn:
                     warnings.append(
                         f'P{idx:02d} (study_split) 讲词页单页口播达 {slen} 字（{n_sents} 句），请核对是否把整句串讲/翻译混入了讲词页'
                     )
-                elif stype == 'study_wide' and (slen > 42 or (n_sents >= 2 and slen > 34)):
+                elif stype == 'study_wide' and (slen > wide_warn or (n_sents >= 2 and slen > wide_multi_warn)):
                     warnings.append(
                         f'P{idx:02d} (study_wide) 单页串讲口播 {slen} 字（{n_sents} 句）：建议按分号/句号/意群拆页并同步移动刷条'
                     )
-                elif stype not in ('appreciation', 'study_split', 'study_wide') and (slen > 45 or n_sents >= 3):
+                elif stype == 'reading' and plan.get('level') == 'L3' and sl.get('focus'):
+                    if slen > 90 and n_sents >= 4:
+                        warnings.append(
+                            f'P{idx:02d} (reading) L3 静态虚线框单页口播达 {slen} 字（{n_sents} 句），画面停滞偏久；建议改用逐句刷条高亮（highlight/marks），同段黄色 3D 结构花字 label 保持不变'
+                        )
+                elif stype == 'reading' and plan.get('level') == 'L3' and (sl.get('marks') or sl.get('highlight')):
+                    if slen > other_warn or n_sents >= 3:
+                        warnings.append(
+                            f'P{idx:02d} (reading) 逐句高亮单页口播达 {slen} 字（{n_sents} 句），可按句进一步拆分刷条（同段 label 保持不变）'
+                        )
+                elif stype not in ('appreciation', 'study_split', 'study_wide') and (slen > other_warn or n_sents >= 3):
                     est_sec = round(slen / 4.5)
                     warnings.append(
                         f'P{idx:02d} ({stype}) 单页口播达 {slen} 字（{n_sents} 句，约 {est_sec} 秒），建议检查是否可按视觉落点拆细'
@@ -554,44 +630,36 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                         warnings.append(
                             f'P{idx:02d} ({stype}) 单页同时刷了多处同色高亮且口播含多分句，若口播系按句依次推进建议用 steps 逐句落刷（确需同屏呼应可忽略）'
                         )
-        if len(content_lens) >= 12:
+        if len(content_lens) >= min_avg_slides:
             avg_c = sum(content_lens) / len(content_lens)
-            if avg_c > 32.0:
+            if avg_c > avg_warn:
                 warnings.append(
                     f'整课分镜粒度偏粗：内容页平均每页口播 {avg_c:.1f} 字（定稿基准均值约 20～25 字），请检查宽板串讲、品读证据与收束胶囊是否可按动作拆细'
                 )
 
-    # 2c. Soft Reminder: consecutive visually identical slides (never suggest inventing callouts/boards!)
+    # 2c. Hard Gate: consecutive visually identical slides (notes differ, visual identical -> BLOCK)
     prev_fp = None
     for idx, sl in enumerate(slides, 1):
         stype = sl.get('type')
         fp = visual_fingerprint(sl)
         if prev_fp is not None and fp == prev_fp and stype not in ('cover', 'section'):
-            warnings.append(
-                f'P{idx-1:02d} → P{idx:02d} ({stype}) 画面配置完全相同，若无原稿【】指定的新高亮/标红/词义/板书变化，请合并为同一页（严禁为切页凭空新增花字或板书）'
+            errors.append(
+                f'P{idx-1:02d} → P{idx:02d} ({stype}) 画面配置完全相同（仅备注不同），违背视觉焦点驱动切页原则：'
+                f'严禁无视觉变化强行翻页，请合并为同一页（严禁为切页凭空新增花字或板书）'
             )
         prev_fp = fp
 
-    # 2d. Soft Reminders: passage length sanity (respect explicit transcript 【出示「……」】 cues first)
+    # 2d. Soft Reminders: passage length sanity & brush density (delegated to lesson_policy)
     tr_show_cjk = ''
+    explicit_hl: set[str] = set()
     if has_tr:
         show_mks = [mk for mk in extract_transcript_markers(tr_text) if any(k in mk for k in ('出示', '展示', '呈现'))]
         tr_show_cjk = norm_cjk(' '.join(show_mks))
-    fulltext_len = max(
-        (len(''.join(s.get('paragraphs', []))) for s in slides if s.get('type') == 'fulltext'),
-        default=999,
-    )
-    for idx, sl in enumerate(slides, 1):
-        stype = sl.get('type')
-        if stype == 'study_split' and len(sl.get('original', '')) > 105:
-            warnings.append(f'P{idx:02d} (study_split) 左窄框正文达 {len(sl.get("original", ""))} 字，长段讲词建议只取当前讲解句所在完整小段（≤100字，不挖空省略）')
-        if fulltext_len >= 45 and stype in ('study_split', 'study_wide'):
-            body_txt = sl.get('original', '').strip()
-            if body_txt:
-                han_cnt = sum(1 for ch in body_txt if '\u4e00' <= ch <= '\u9fff')
-                explicitly_shown = bool(tr_show_cjk and norm_cjk(body_txt) and norm_cjk(body_txt) in tr_show_cjk)
-                if han_cnt < 25 and not explicitly_shown:
-                    warnings.append(f'P{idx:02d} ({stype}) 板面正文仅 {han_cnt} 个汉字（“{body_txt}”），且未见逐字稿明确【出示】该短句；如逐字稿未划定范围，建议按 35～65 汉字语意块或自然段入板')
+        explicit_hl = {
+            compact(normalize_chinese_punctuation(match))
+            for match in re.findall(r'【高亮\s*「([^」]+)」\s*】', _cut_post_lesson(tr_text))
+        }
+    warnings.extend(passage_and_density_warnings(plan, tr_show_cjk=tr_show_cjk, explicit_highlights=explicit_hl))
 
     # 2e. Pedagogical soft reminders: unidirectional study loop & Section 3 visual distinction
     if POLICY.get('pedagogy_policy', {}).get('warn_study_loop_thrash', True):
@@ -617,6 +685,16 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     f'P{idx:02d} (study_split) 同一语段在宽板与分栏之间往返切屏（建议单向闭环：宽板亮底 → 连续分栏逐词叠加 → 宽板串讲收束）'
                 )
 
+    # 2e-bis. Every definition study_split slide MUST have a left-panel highlight/marks brush
+    for idx, sl in enumerate(slides, 1):
+        if sl.get('type') != 'study_split' or sl.get('syntax'):
+            continue
+        if sl.get('definitions') and not (sl.get('highlight') or sl.get('marks')):
+            errors.append(
+                f'P{idx:02d} (study_split) 词义解释页缺少左侧原文高亮刷条：'
+                f'讲字词页必须同时具备「当前词标红 + 所在分句高亮刷条（highlight/marks）」，严禁只标红不出高亮条'
+            )
+
     app_marked_slides = []
     app_has_distinct_visual = False
     for sl in slides:
@@ -628,9 +706,14 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if any(isinstance(m, dict) and m.get('mode') == 'frame' for m in raw_m):
                     app_has_distinct_visual = True
             tt = sl.get('theme_tag')
-            if isinstance(tt, dict) and tt.get('style') in ('viewpoint_dashed', 'card_dashed'):
+            _distinct_tag_styles = (
+                'point_tag', 'item36', 'focus_note', 'note_tag', 'item06',
+                'viewpoint_dashed', 'card_dashed',
+                'l1_orange_outline', 'l1_blue_outline', 'l1_green_outline', 'l1_orange', 'l1_blue',
+            )
+            if isinstance(tt, dict) and tt.get('style') in _distinct_tag_styles:
                 app_has_distinct_visual = True
-            elif isinstance(tt, list) and any(isinstance(x, dict) and x.get('style') in ('viewpoint_dashed', 'card_dashed') for x in tt):
+            elif isinstance(tt, list) and any(isinstance(x, dict) and x.get('style') in _distinct_tag_styles for x in tt):
                 app_has_distinct_visual = True
         elif stype == 'table':
             app_has_distinct_visual = True
@@ -652,6 +735,60 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 break
         if all_orange:
             warnings.append('第三环节连续品读页全部使用默认橙黄刷条且未见观点卡/胶囊卡/圆形徽章/对比表，建议改用 blue/green 刷条或配合第三环节专属组件以区分第二环节')
+
+    # 2f. L3 reading structure-chunk gate & reading_intro placement gate
+    pac_pol_r = POLICY.get('pacing_policy', {})
+    l3_typ = pac_pol_r.get('l3_reading_typical_pages', [3, 5])
+    l3_typ_lo = int(l3_typ[0]) if isinstance(l3_typ, (list, tuple)) and len(l3_typ) >= 1 else 3
+    l3_typ_hi = int(l3_typ[1]) if isinstance(l3_typ, (list, tuple)) and len(l3_typ) >= 2 else 5
+    l3_focus_warn = int(pac_pol_r.get('l3_reading_focus_pages_warn', max(6, l3_typ_hi + 1)))
+    l3_focus_err = int(pac_pol_r.get('l3_reading_focus_pages_error', 9))
+    l3_unlabeled_err = int(pac_pol_r.get('l3_reading_unlabeled_focus_error', 2))
+
+    reading_indices = [i for i, sl in enumerate(slides, 1) if sl.get('type') == 'reading']
+    if reading_indices:
+        first_reading_page = reading_indices[0]
+        for i in reading_indices:
+            if slides[i - 1].get('reading_intro') and i != first_reading_page:
+                errors.append(
+                    f'P{i:02d} (reading) 严禁将 reading_intro: true 放在非首张通读页（首张通读页为 P{first_reading_page:02d}）；'
+                    f'通读中后段或结语不得用 reading_intro 占位'
+                )
+        if plan.get('level') == 'L3':
+            l3_focus_pages = []
+            l3_unlabeled_focus_pages = []
+            for i in reading_indices:
+                sl = slides[i - 1]
+                if sl.get('reading_intro'):
+                    continue
+                if sl.get('focus'):
+                    f_obj = sl['focus']
+                    has_dashed_frame = not (isinstance(f_obj, dict) and f_obj.get('mode') == 'brush')
+                else:
+                    raw_marks = sl.get('marks') or ([sl['highlight']] if sl.get('highlight') else [])
+                    if not raw_marks:
+                        continue
+                    has_dashed_frame = any(isinstance(m, dict) and m.get('mode') == 'frame' for m in raw_marks)
+                if has_dashed_frame:
+                    l3_focus_pages.append(i)
+                    if not str(sl.get('label') or '').strip():
+                        l3_unlabeled_focus_pages.append(i)
+            if len(l3_focus_pages) >= l3_focus_err:
+                errors.append(
+                    f'L3 古文通读带 focus 虚线框页数达 {len(l3_focus_pages)} 页（基线 {l3_typ_lo}～{l3_typ_hi} 页，硬上限 <{l3_focus_err} 页）：'
+                    f'严禁逐句跳画虚线框；请归并为 3～5 个结构大块（每大块 1 页，严禁同一画面拆成多页只换备注）'
+                )
+            elif len(l3_focus_pages) > l3_focus_warn:
+                warnings.append(
+                    f'L3 古文通读带 focus 虚线框页数达 {len(l3_focus_pages)} 页（基线 {l3_typ_lo}～{l3_typ_hi} 页，预警线 >{l3_focus_warn} 页），'
+                    f'建议归并为 3～5 个结构大块'
+                )
+            if len(l3_unlabeled_focus_pages) >= l3_unlabeled_err:
+                pages_str = '、'.join(f'P{p:02d}' for p in l3_unlabeled_focus_pages[:8])
+                errors.append(
+                    f'L3 古文通读有 {len(l3_unlabeled_focus_pages)} 页带虚线框但缺少黄色 3D label（裸虚线框：{pages_str}，上限 <{l3_unlabeled_err} 页），'
+                    f'请为结构大块补配简洁 label 或合并回同块'
+                )
 
     # 3. Hard Gate + Reminders against transcript 【】 cues (anti-fabrication for callouts/boards/Q&A/translations)
     if has_tr:
@@ -705,14 +842,29 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
         warned_long_boards: set[str] = set()
         # Each slot represents a board, not the number of progressive reveals on it.
         generic_boards: list[tuple[int, str, str, str]] = []
+        unplanned_sec3_boards: list[tuple[int, str, str, str]] = []
 
         fab_callouts = []
+        fab_theme_tags = []
         fab_boards = []
         fab_prompts = []
         fab_translations = []
         fab_tables = []
+        fab_takeaways = []
         bad_reading_types = []
         cur_section = ''
+
+        cal_pol = POLICY['callout_policy']
+        fid_pol = POLICY.get('fidelity_policy', {})
+        read_lbl_max = int(cal_pol['reading_label_max_chars'])
+        max_co_chars = int(cal_pol['max_spoken_callout_chars'])
+        max_co_extracted = int(cal_pol['max_spoken_extracted_callouts'])
+        enforce_co_cap = bool(fid_pol.get('enforce_unplanned_callout_cap', True))
+        max_sec3_boards = int(fid_pol.get('max_unplanned_sec3_boards', 1))
+        min_ground = float(fid_pol.get('min_unplanned_grounding_ratio', 0.70))
+        min_takeaway_ground = float(fid_pol.get('min_summary_takeaway_grounding_ratio', 0.65))
+        min_theme_ground = float(fid_pol.get('min_theme_tag_grounding_ratio', 0.65))
+        max_theme_chars = int(fid_pol.get('max_theme_tag_chars', 16))
 
         for idx, sl in enumerate(slides, 1):
             stype = sl.get('type', '')
@@ -731,7 +883,7 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                         pass
                     elif all_markers_cjk and _text_grounded_in(lb, all_markers_cjk, min_ratio=0.55):
                         pass
-                    elif stype == 'reading' and len(norm_cjk(lb)) <= 10 and _text_grounded_in(lb, tr_all_cjk, min_ratio=0.5):
+                    elif stype == 'reading' and len(norm_cjk(lb)) <= read_lbl_max and _text_grounded_in(lb, tr_all_cjk, min_ratio=0.5):
                         pass
                     else:
                         fab_callouts.append((idx, stype, lb))
@@ -750,33 +902,58 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if all_markers_cjk and _text_grounded_in(ct, all_markers_cjk, min_ratio=0.55):
                     continue
                 ct_key = norm_cjk(ct)
-                if ct_key and len(ct_key) <= 12 and _text_grounded_in(ct, tr_all_cjk, min_ratio=0.5):
+                if ct_key and len(ct_key) <= max_co_chars and _text_grounded_in(ct, tr_all_cjk, min_ratio=min_ground):
                     if ct_key in used_generic_callouts or len(used_generic_callouts) < callout_generic_slots:
                         used_generic_callouts.add(ct_key)
                         continue
-                    if ct_key in unplanned_callouts or len(unplanned_callouts) < 2:
+                    if ct_key in unplanned_callouts or len(unplanned_callouts) < max_co_extracted:
                         unplanned_callouts.add(ct_key)
+                        continue
+                    if enforce_co_cap:
+                        fab_callouts.append((idx, stype, f'{ct}（超出计划外口播提炼上限 {max_co_extracted} 个）'))
                         continue
                     if ct_key not in warned_extra_callouts:
                         warned_extra_callouts.add(ct_key)
-                        warnings.append(f'P{idx:02d} ({stype}) 口播提炼短花字「{ct}」超过 2 个建议上限，请确认确有必要')
+                        warnings.append(f'P{idx:02d} ({stype}) 口播提炼短花字「{ct}」超过 {max_co_extracted} 个建议上限，请确认确有必要')
                     continue
                 fab_callouts.append((idx, stype, ct))
+
+            # 3a-tag. Theme tags / viewpoint cards must be grounded in transcript
+            raw_tt = sl.get('theme_tag')
+            if raw_tt:
+                tt_items = raw_tt if isinstance(raw_tt, list) else [raw_tt]
+                for item in tt_items:
+                    t_raw = item.strip() if isinstance(item, str) else str(item.get('text', '') if isinstance(item, dict) else '').strip()
+                    if not t_raw:
+                        continue
+                    if callout_payload_cjk and _text_grounded_in(t_raw, callout_payload_cjk, min_ratio=0.5):
+                        continue
+                    if all_markers_cjk and _text_grounded_in(t_raw, all_markers_cjk, min_ratio=0.55):
+                        continue
+                    t_core = re.sub(
+                        r'^(?:写法|特点|要点|角度|方面|层面|品质|形象|第)?[一二三四五六七八九十0-9]+[：:、.\s]*',
+                        '',
+                        t_raw,
+                    ).strip() or t_raw
+                    if len(norm_cjk(t_raw)) > max_theme_chars or not _theme_tag_grounded(t_core, tr_all_cjk, min_ratio=min_theme_ground):
+                        fab_theme_tags.append((idx, stype, t_raw))
 
             # 3b. Boards / focus_note / title_note / sequence_cards
             board_entries = []
             if sl.get('focus_note'):
-                board_entries.append(('focus_note', '', str(sl['focus_note'])))
+                board_entries.append(('focus_note', '', str(sl['focus_note']), []))
             if sl.get('title_note'):
                 tn = sl['title_note']
-                board_entries.append(('title_note', '', tn if isinstance(tn, str) else str(tn.get('text', ''))))
+                board_entries.append(('title_note', '', tn if isinstance(tn, str) else str(tn.get('text', '')), []))
             if sl.get('sequence_cards'):
                 sc_list = sl['sequence_cards'] if isinstance(sl['sequence_cards'], list) else [sl['sequence_cards']]
-                sc_txt = ' '.join(
-                    (c.get('title', '') + ' ' + ' '.join(str(x) for x in c.get('items', [])))
-                    for c in sc_list if isinstance(c, dict)
-                )
-                board_entries.append(('sequence_cards', '', sc_txt))
+                sc_subs = []
+                for c in sc_list:
+                    if isinstance(c, dict):
+                        if c.get('title'):
+                            sc_subs.append(str(c['title']))
+                        sc_subs.extend(str(x) for x in c.get('items', []) if str(x).strip())
+                board_entries.append(('sequence_cards', '', ' '.join(sc_subs), sc_subs))
             if sl.get('board'):
                 b_list = sl['board'] if isinstance(sl['board'], list) else [sl['board']]
                 for b in b_list:
@@ -788,15 +965,23 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                         for k in ('title', 'name', 'text', 'allusion', 'meaning', 'story', 'moral', 'body', 'question', 'footer')
                         if b.get(k)
                     ]
+                    sub_items = [
+                        str(b.get(k, '')).strip()
+                        for k in ('text', 'allusion', 'meaning', 'story', 'moral', 'body', 'question', 'footer')
+                        if str(b.get(k, '')).strip()
+                    ]
                     if b.get('items'):
-                        parts.extend(_board_item_text(x) for x in b['items'])
+                        it_txts = [_board_item_text(x).strip() for x in b['items'] if _board_item_text(x).strip()]
+                        parts.extend(it_txts)
+                        sub_items.extend(it_txts)
                     if b.get('slots'):
-                        slot_texts = [_board_item_text(x) for x in b['slots']]
+                        slot_texts = [_board_item_text(x).strip() for x in b['slots'] if _board_item_text(x).strip()]
                         parts.extend(t for t in slot_texts if t not in parts)
+                        sub_items.extend(t for t in slot_texts if t not in sub_items)
                     theme = norm_cjk(str(b.get('name') or b.get('title') or b.get('label') or ''))
-                    board_entries.append((kind, theme, ' '.join(parts)))
+                    board_entries.append((kind, theme, ' '.join(parts), sub_items))
 
-            for bkind, theme, btxt in board_entries:
+            for bkind, theme, btxt, sub_items in board_entries:
                 btxt = btxt.strip()
                 if not btxt:
                     continue
@@ -806,15 +991,21 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 # Also allow if explicitly written inside any 【】 marker (e.g. 【清板书：...】 rendered as sequence_cards)
                 if all_markers_cjk and _text_grounded_in(btxt, all_markers_cjk, min_ratio=0.55):
                     continue
+                # Per-item grounding helper so real items cannot mask a fabricated item/slot/footer
+                def _all_subitems_grounded(items_list: list[str], ratio: float) -> bool:
+                    for sub in items_list:
+                        if len(norm_cjk(sub)) >= 2 and not _text_grounded_in(sub, tr_all_cjk, min_ratio=ratio):
+                            return False
+                    return True
                 # Lightweight title_note / focus_note grounded in manuscript spoken text is allowed across sections
-                if bkind in ('title_note', 'focus_note') and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
+                if bkind in ('title_note', 'focus_note') and _text_grounded_in(btxt, tr_all_cjk, min_ratio=min_ground):
                     content = norm_cjk(btxt)
                     if len(content) > 28 and not has_explicit_board_marker and content not in warned_long_boards:
                         warned_long_boards.add(content)
                         warnings.append(f'P{idx:02d} ({stype}) 说明签较长（{len(content)} 字），建议精简为短句或直接留作口播')
                     continue
                 # Allow if transcript has generic 【出人物板】/【出道理板】 cues AND board text is grounded in transcript
-                if board_generic_slots > 0 and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
+                if board_generic_slots > 0 and _text_grounded_in(btxt, tr_all_cjk, min_ratio=min_ground) and _all_subitems_grounded(sub_items, min_ground):
                     content = norm_cjk(btxt)
                     state = (idx, bkind, theme, content)
                     matched_generic = False
@@ -830,17 +1021,29 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                     if len(generic_boards) < board_generic_slots:
                         generic_boards.append(state)
                         continue
-                # Third section (品读/主题辨析): AI may freely choose native boards grounded in the manuscript
-                if in_third_sec and _text_grounded_in(btxt, tr_all_cjk, min_ratio=0.55):
+                # Third section (品读/主题辨析): up to max_sec3_boards (default 1) closing board group grounded in manuscript
+                if in_third_sec and _text_grounded_in(btxt, tr_all_cjk, min_ratio=min_ground) and _all_subitems_grounded(sub_items, min_ground):
                     content = norm_cjk(btxt)
-                    if (bkind in _LONG_PROSE_BOARD_KINDS and len(content) > 25
-                            and not has_explicit_board_marker and content not in warned_long_boards):
-                        warned_long_boards.add(content)
-                        warnings.append(
-                            f'P{idx:02d} ({stype}/{bkind}) 第三环节使用了较长泛用文本框（{len(content)} 字），'
-                            f'请确认确属主旨/哲理收束；若只是普通分析口播，建议留在原文页用刷条/追刷/句内标红推进，人物归纳优先用 character 胶囊、对照优先用 table'
-                        )
-                    continue
+                    state = (idx, bkind, theme, content)
+                    matched_sec3 = False
+                    for slot, (page, kind, topic, previous) in enumerate(unplanned_sec3_boards):
+                        if kind != bkind or theme != topic:
+                            continue
+                        if previous == content or (page == idx - 1 and (theme or content.startswith(previous) or previous.startswith(content))):
+                            unplanned_sec3_boards[slot] = state
+                            matched_sec3 = True
+                            break
+                    if matched_sec3 or len(unplanned_sec3_boards) < max_sec3_boards:
+                        if not matched_sec3:
+                            unplanned_sec3_boards.append(state)
+                        if (bkind in _LONG_PROSE_BOARD_KINDS and len(content) > 25
+                                and not has_explicit_board_marker and content not in warned_long_boards):
+                            warned_long_boards.add(content)
+                            warnings.append(
+                                f'P{idx:02d} ({stype}/{bkind}) 第三环节使用了较长泛用文本框（{len(content)} 字），'
+                                f'请确认确属主旨/哲理收束；若只是普通分析口播，建议留在原文页用刷条/追刷/句内标红推进，人物归纳优先用 character 胶囊、对照优先用 table'
+                            )
+                        continue
                 fab_boards.append((idx, stype, bkind, btxt[:50]))
 
             # 3c. Sentence translation boxes (must come from transcript, and only when requested)
@@ -851,39 +1054,55 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 elif not has_translation_cue and norm_cjk(tt) not in marked_cjk:
                     fab_translations.append((idx, stype, f'逐字稿【】未要求出句译框却添加了「{tt[:40]}」'))
 
-            # 3d. Prompt question & answer must be grounded in transcript
+            # 3d. Prompt question must be grounded in transcript (same-page prompt.answer is blocked by lesson_policy)
             if stype == 'prompt':
                 q = str(sl.get('question', '') or '').strip()
                 if q and not _prompt_grounded(q, tr_all_cjk):
                     fab_prompts.append((idx, '提问', q[:50]))
-                a = str(sl.get('answer', '') or '').strip()
-                if a and not _prompt_grounded(a, tr_all_cjk):
-                    fab_prompts.append((idx, '答案', a[:50]))
 
             # 3e-reading. 古文通读环节严禁误用 appreciation（否则错用 L1 P29 品读底页并丢失通读分级标注规则）
             in_reading_sec = (cur_section == '古文通读' or str(sl.get('section', '')).strip() == '古文通读')
             if stype == 'appreciation' and in_reading_sec:
                 bad_reading_types.append(idx)
 
-            # 3e-pre. Tables: hard-blocked in 古文通读 without explicit cue; elsewhere allowed when cell text is grounded in manuscript
+            # 3e-pre. Tables: hard-blocked in 古文通读 without explicit cue; elsewhere require every data row grounded in manuscript
             if stype == 'table' or sl.get('table'):
                 tbl_obj = sl.get('table') if isinstance(sl.get('table'), dict) else sl
                 hdr = tbl_obj.get('headers') or (tbl_obj.get('rows')[0] if tbl_obj.get('rows') else [])
                 preview = '｜'.join(str(x) for x in hdr[:3])[:36] if hdr else '表格'
                 in_reading = (cur_section == '古文通读' or str(sl.get('section', '')).strip() == '古文通读')
+                row_texts = []
                 cell_parts = [str(x) for x in (tbl_obj.get('headers') or []) if str(x).strip()]
                 for r in (tbl_obj.get('rows') or []):
                     if isinstance(r, list):
-                        cell_parts.extend(str(c) for c in r if str(c).strip())
+                        r_cells = [str(c).strip() for c in r if str(c).strip()]
+                        cell_parts.extend(r_cells)
+                        if r_cells:
+                            row_texts.append(' '.join(r_cells))
                 cells_txt = ' '.join(cell_parts)
                 if in_reading and not has_table_cue and not src_tables:
                     fab_tables.append((idx, True, f'古文通读未要求出表却使用了表格「{preview}」（情节/结构脉络请改在 reading 页用黄色结构花字 label 配合原文高亮）'))
-                elif not has_table_cue and not src_tables and cells_txt and not _text_grounded_in(cells_txt, tr_all_cjk, min_ratio=0.5):
-                    fab_tables.append((idx, False, f'表格内容未在原稿中出现：「{preview}」'))
+                elif not has_table_cue and not src_tables:
+                    ungrounded_row = next(
+                        (rt for rt in row_texts if len(norm_cjk(rt)) >= 2 and not _text_grounded_in(rt, tr_all_cjk, min_ratio=min_ground)),
+                        None,
+                    )
+                    if ungrounded_row is not None:
+                        fab_tables.append((idx, False, f'表格内容未在原稿中出现（数据行脱离逐字稿）：「{ungrounded_row[:36]}」'))
+                    elif cells_txt and not _text_grounded_in(cells_txt, tr_all_cjk, min_ratio=0.65):
+                        fab_tables.append((idx, False, f'表格内容未在原稿中出现：「{preview}」'))
+
+            # 3e-summary. Summary takeaway must be grounded in transcript
+            if stype == 'summary':
+                tk = str(sl.get('takeaway', '') or '').strip()
+                if tk and not _text_grounded_in(tk, tr_all_cjk, min_ratio=min_takeaway_ground):
+                    fab_takeaways.append((idx, tk[:50]))
 
         if ambiguous:
             for idx, stype, ct in fab_callouts:
                 warnings.append(f'P{idx:02d} ({stype}) 花字来源待核「{ct}」，请对照原稿颜色或方括号标记')
+            for idx, stype, tt_txt in fab_theme_tags:
+                warnings.append(f'P{idx:02d} ({stype}) 观点卡来源待核「{tt_txt}」，请对照原稿颜色或方括号标记')
             for idx, stype, kind, txt in fab_boards:
                 warnings.append(f'P{idx:02d} ({stype}/{kind}) 板书来源待核「{txt}」，请对照原稿颜色或方括号标记')
             for idx, stype, msg in fab_translations:
@@ -892,13 +1111,21 @@ def check_plan(plan: dict, recording_path: Path | None = None, transcript_path: 
                 if not hard_reading:
                     warnings.append(f'P{idx:02d} (table) 表格来源待核，{msg}')
         if fab_callouts and not ambiguous:
-            errors.append(f'发现 {len(fab_callouts)} 处违规花字/结构标签（稿外杜撰，或计划外口播提炼花字超过 2 个上限）：')
+            errors.append(f'发现 {len(fab_callouts)} 处违规花字/结构标签（稿外杜撰，或计划外口播提炼花字超过 {max_co_extracted} 个上限）：')
             for idx, stype, ct in fab_callouts[:10]:
                 errors.append(f'  - P{idx:02d} ({stype}) 违规花字：「{ct}」')
+        if fab_theme_tags and not ambiguous:
+            errors.append(f'发现 {len(fab_theme_tags)} 处脱离逐字稿杜撰或过长的观点卡/主题标签（theme_tag）：')
+            for idx, stype, tt_txt in fab_theme_tags[:10]:
+                errors.append(f'  - P{idx:02d} ({stype}) 违规观点卡：「{tt_txt}」')
         if fab_boards and not ambiguous:
-            errors.append(f'发现 {len(fab_boards)} 处逐字稿【】未要求的额外板书（严禁把普通口播擅自提炼成新板书）：')
+            errors.append(f'发现 {len(fab_boards)} 处逐字稿【】未要求或脱离原稿的额外板书（第三环节计划外收束板上限 {max_sec3_boards} 组，且每条须源于原稿）：')
             for idx, stype, bkind, btxt in fab_boards[:10]:
-                errors.append(f'  - P{idx:02d} ({stype}/{bkind}) 未指定板书：「{btxt}」')
+                errors.append(f'  - P{idx:02d} ({stype}/{bkind}) 违规板书：「{btxt}」')
+        if fab_takeaways and not ambiguous:
+            errors.append(f'发现 {len(fab_takeaways)} 处脱离逐字稿杜撰的总结页品读收获（takeaway）：')
+            for idx, tk in fab_takeaways[:6]:
+                errors.append(f'  - P{idx:02d} (summary) 稿外总结：「{tk}」')
         if fab_translations and not ambiguous:
             errors.append(f'发现 {len(fab_translations)} 处未经原稿要求的句译框：')
             for idx, stype, msg in fab_translations[:8]:
