@@ -15,8 +15,10 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,6 +48,34 @@ PARTIAL_PROTECTED_PREFIXES = (
     'assets/layout-reference/',
 )
 USER_AGENT = 'ClassicalPptAutoUpdate/2.0'
+BASELINE_VERSION = '20261230-120000'
+_VERSION_TS_RE = re.compile(r'^(\d{8})-(\d{6})(?:-|$)')
+
+
+def parse_version_ts(version: str):
+    if not isinstance(version, str):
+        return None
+    m = _VERSION_TS_RE.match(version.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def effective_local_version(state: dict) -> str:
+    local_ver = str((state or {}).get('version', '') or '').strip()
+    local_ts = parse_version_ts(local_ver)
+    base_ts = parse_version_ts(BASELINE_VERSION)
+    if local_ts and base_ts:
+        return local_ver if local_ts >= base_ts else BASELINE_VERSION
+    return local_ver or BASELINE_VERSION
+
+
+def is_older_version(remote_ver: str, local_ver: str) -> bool:
+    r_ts = parse_version_ts(remote_ver)
+    l_ts = parse_version_ts(local_ver)
+    if r_ts is None or l_ts is None:
+        return False
+    return r_ts < l_ts
 
 
 def is_protected_in_partial(rel_posix: str) -> bool:
@@ -172,7 +202,8 @@ def fetch_manifest(urls, token: str, timeout: float, state: dict = None):
     if token:
         headers['X-Skill-Token'] = token
     last_err = None
-    for base in urls:
+    candidates = []
+    for idx, base in enumerate(urls):
         base = str(base).strip().rstrip('/')
         if not base:
             continue
@@ -182,12 +213,19 @@ def fetch_manifest(urls, token: str, timeout: float, state: dict = None):
                 if resp.status == 200:
                     data = json.loads(resp.read().decode('utf-8'))
                     if isinstance(data, dict) and isinstance(data.get('files'), dict):
-                        return base, data
-                    last_err = f'{base}: invalid manifest payload'
+                        candidates.append((idx, base, data))
+                    else:
+                        last_err = f'{base}: invalid manifest payload'
                 else:
                     last_err = f'{base}: HTTP {resp.status}'
         except Exception as exc:
             last_err = f'{base}: {exc}'
+    if candidates:
+        _, best_base, best_data = max(
+            candidates,
+            key=lambda item: (parse_version_ts(item[2].get('version', '')) or (0, 0), -item[0]),
+        )
+        return best_base, best_data
     return None, last_err
 
 
@@ -303,12 +341,27 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
     state = load_json(STATE_FILE, {'version': '', 'tree_hash': '', 'hash_cache': {}, 'tracked': []})
     base_url, manifest_or_err = fetch_manifest(urls, token, timeout, state=state)
     if not base_url or not isinstance(manifest_or_err, dict) or 'files' not in manifest_or_err:
+        if not check_only and not override_url:
+            state['last_check_ts'] = time.time()
+            try:
+                save_json_atomic(STATE_FILE, state)
+            except Exception:
+                pass
         log_line(f'托管主机未在线或不可达，保留当前本地版本（{manifest_or_err}）', verbose)
         return 0
 
     manifest = manifest_or_err
     if not check_only and not override_url:
         apply_migrate_urls(manifest, cfg, verbose)
+    remote_ver = manifest.get('version', '')
+    local_ver = effective_local_version(state)
+    if is_older_version(remote_ver, local_ver):
+        if not check_only:
+            state['last_check_ts'] = time.time()
+            save_json_atomic(STATE_FILE, state)
+        log_line(f'远端版本 ({remote_ver}) 早于本地版本 ({local_ver})，跳过降级覆盖 <- {base_url}', verbose)
+        return 0
+
     raw_remote_files = manifest['files']
     remote_files = {
         rel: meta for rel, meta in raw_remote_files.items()
@@ -319,7 +372,6 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
         log_line(f'忽略清单中的 {unsafe_count} 个非法或缺少摘要的路径条目', verbose)
 
     is_partial = bool(manifest.get('partial', False))
-    remote_ver = manifest.get('version', '')
     remote_tree = manifest.get('tree_hash', '')
 
     hash_cache = state.get('hash_cache', {})
@@ -359,6 +411,7 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
         else:
             state['tracked'] = sorted(remote_files.keys())
         if not check_only:
+            state['last_check_ts'] = time.time()
             save_json_atomic(STATE_FILE, state)
             report_sync_result(base_url, token, timeout, version=remote_ver, tree_hash=remote_tree, status='up_to_date')
         log_line(f'已是最新版本 ({remote_ver}，{mode_label} {len(remote_files)} 个文件，全部一致) <- {base_url}', verbose)
@@ -428,6 +481,7 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
         managed = (prev_tracked - actually_deleted) | (set(remote_files.keys()) - set(locked_skipped))
         state['partial_tracked'] = sorted(managed)
     state['hash_cache'] = hash_cache
+    state['last_check_ts'] = time.time()
     save_json_atomic(STATE_FILE, state)
 
     report_sync_result(
@@ -448,6 +502,47 @@ def sync_once(override_url=None, check_only=False, verbose=False) -> int:
         verbose,
     )
     return 0
+
+
+def maybe_sync_in_background():
+    """Trigger a non-blocking single-shot background sync on entry-script runs (with cooldown)."""
+    if (SKILL_ROOT / '.dev-source').is_file():
+        return False
+    if os.environ.get('CLASSICAL_PPT_NO_AUTO_UPDATE') == '1':
+        return False
+    cfg = load_json(CONFIG_FILE, {})
+    if not cfg.get('urls'):
+        return False
+    interval_min = max(5, int(cfg.get('interval_minutes', 30) or 30))
+    state = load_json(STATE_FILE, {})
+    last_ts = float(state.get('last_check_ts', 0) or 0)
+    if time.time() - last_ts < interval_min * 60:
+        return False
+    if LOCK_FILE.is_file():
+        try:
+            if time.time() - LOCK_FILE.stat().st_mtime < 600:
+                return False
+        except OSError:
+            pass
+    exe = Path(sys.executable)
+    if os.name == 'nt' and exe.name.lower() == 'python.exe':
+        pyw = exe.with_name('pythonw.exe')
+        if pyw.is_file():
+            exe = pyw
+    kwargs = {
+        'cwd': str(SKILL_ROOT),
+        'stdin': subprocess.DEVNULL,
+        'stdout': subprocess.DEVNULL,
+        'stderr': subprocess.DEVNULL,
+        'close_fds': True,
+    }
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    try:
+        subprocess.Popen([str(exe), str(Path(__file__).resolve())], **kwargs)
+        return True
+    except Exception:
+        return False
 
 
 def main():

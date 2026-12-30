@@ -113,3 +113,56 @@ class Integration(unittest.TestCase):
         errors=content_errors(plan,'【词义板：或＝有的 梗 gěng＝叶柄】')
         self.assertIn('遗漏原稿【词义板】词条：梗',errors)
         self.assertIn('遗漏原稿【词义板】词条：或',content_errors({'slides':[]},'【词义板：或＝有的】'))
+
+    def test_updater_prevents_downgrade_and_picks_newest_host(self):
+        import io
+        class _Resp:
+            def __init__(self, payload):
+                self.status = 200
+                self._raw = json.dumps(payload).encode('utf-8')
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        old_m = {'version': '20261216-225936-c43726', 'files': {'SKILL.md': {'sha256': 'old'}}}
+        new_m = {'version': '20261231-090000-abcdef', 'files': {'SKILL.md': {'sha256': 'new'}}}
+        def fake_urlopen(req, timeout=5):
+            return _Resp(old_m if 'old.host' in req.full_url else new_m)
+
+        with patch.object(auto_update, 'urlopen', side_effect=fake_urlopen):
+            base, data = auto_update.fetch_manifest(['https://old.host', 'http://new.host'], '', 3)
+        self.assertEqual(base, 'http://new.host')
+        self.assertEqual(data['version'], new_m['version'])
+
+        cfg = self.root / 'sync_config.json'
+        state_file = self.root / '.sync_state.json'
+        cfg.write_text(json.dumps({'urls': ['https://old.host']}), encoding='utf-8')
+        with patch.multiple(auto_update, SKILL_ROOT=self.root, CONFIG_FILE=cfg, STATE_FILE=state_file,
+                            LOG_FILE=self.root / 'sync.log',
+                            fetch_manifest=lambda *a, **kw: ('https://old.host', old_m)), \
+                patch.object(auto_update, 'download_file') as dl:
+            auto_update.sync_once()
+            dl.assert_not_called()
+        saved = json.loads(state_file.read_text(encoding='utf-8'))
+        self.assertIn('last_check_ts', saved)
+
+    def test_maybe_sync_in_background_respects_dev_and_cooldown(self):
+        cfg = self.root / 'sync_config.json'
+        state_file = self.root / '.sync_state.json'
+        cfg.write_text(json.dumps({'urls': ['https://example.invalid'], 'interval_minutes': 30}), encoding='utf-8')
+        with patch.multiple(auto_update, SKILL_ROOT=self.root, CONFIG_FILE=cfg, STATE_FILE=state_file,
+                            LOCK_FILE=self.root / '.sync.lock'), \
+                patch.object(auto_update.subprocess, 'Popen') as popen:
+            self.assertTrue(auto_update.maybe_sync_in_background())
+            popen.assert_called_once()
+            popen.reset_mock()
+            state_file.write_text(json.dumps({'last_check_ts': 9e12}), encoding='utf-8')
+            self.assertFalse(auto_update.maybe_sync_in_background())
+            popen.assert_not_called()
+            state_file.unlink()
+            (self.root / '.dev-source').touch()
+            self.assertFalse(auto_update.maybe_sync_in_background())
+            popen.assert_not_called()

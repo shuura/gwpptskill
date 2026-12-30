@@ -167,6 +167,11 @@ def main():
     a.add_argument('--no-geom',dest='geom',action='store_false',help='跳过 COM 几何体检，仅查静态 XML')
     for opt in ('source','recording','components','report'):a.add_argument('--'+opt,type=Path)
     args=p.parse_args()
+    try:
+        from auto_update import maybe_sync_in_background
+        maybe_sync_in_background()
+    except Exception:
+        pass
     if args.mode=="rules":
         rule_file=Path(__file__).resolve().parents[1]/'references'/'现行制作规范.md'
         print(f"{rule_file}\n{rule_file.read_text(encoding='utf-8-sig')}")

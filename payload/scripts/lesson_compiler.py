@@ -320,6 +320,11 @@ def _append(action, level, slides, trace, state):
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__); p.add_argument("source",type=Path); p.add_argument("actions",type=Path); p.add_argument("--plan",type=Path,required=True); p.add_argument("--trace",type=Path,required=True); a=p.parse_args(argv)
+    try:
+        from auto_update import maybe_sync_in_background
+        maybe_sync_in_background()
+    except Exception:
+        pass
     plan,trace=compile_plan(a.source.read_text(encoding="utf-8-sig"),load_actions(a.actions))
     a.plan.write_text(json.dumps(plan,ensure_ascii=False,indent=2),encoding="utf-8"); a.trace.write_text(json.dumps(trace,ensure_ascii=False,indent=2),encoding="utf-8"); print(f"compiled {len(plan['slides'])} pages")
 if __name__ == "__main__": main()

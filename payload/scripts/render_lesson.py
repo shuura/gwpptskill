@@ -3637,6 +3637,11 @@ def main():
     p.add_argument('--style-preset', choices=tuple(STYLE_PRESETS), help='可选体裁预设起点：lyric_airy / prose_balanced / long_compact')
     p.add_argument('--metrics-out', type=Path, help='样页疏密体检 JSON 输出路径（默认 <output>-metrics.json）')
     args = p.parse_args()
+    try:
+        from auto_update import maybe_sync_in_background
+        maybe_sync_in_background()
+    except Exception:
+        pass
     render_plan(
         args.plan,
         args.output,

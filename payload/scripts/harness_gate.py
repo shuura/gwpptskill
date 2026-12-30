@@ -1265,6 +1265,11 @@ def main():
     p.add_argument('--transcript', type=Path, help='带标记逐字稿路径（.md / .txt / .pdf / .docx）')
     p.add_argument('--checklist', action='store_true', help='仅输出原稿极简防漏清单（录音句 + 【】标记 + 表格）')
     args = p.parse_args()
+    try:
+        from auto_update import maybe_sync_in_background
+        maybe_sync_in_background()
+    except Exception:
+        pass
     if args.checklist:
         print_checklist(args.recording, args.transcript)
         return

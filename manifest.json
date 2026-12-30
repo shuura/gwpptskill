@@ -1,11 +1,11 @@
 {
   "skill": "classical-ppt-simple",
   "partial": true,
-  "version": "20261230-005517-5097c3",
-  "tree_hash": "5097c3df42f3",
-  "generated_at": "2026-12-30T00:55:17+08:00",
+  "version": "20261230-115434-bda82f",
+  "tree_hash": "bda82f1a4b6f",
+  "generated_at": "2026-12-30T11:54:34+08:00",
   "file_count": 82,
-  "total_bytes": 4612173,
+  "total_bytes": 4618818,
   "files": {
     "SKILL.md": {
       "size": 6009,
@@ -192,8 +192,8 @@
       "sha256": "09290849fcca805327023eff3a60aeb70ca6785f5c5cc2238209c73e80d0b777"
     },
     "scripts/auto_update.py": {
-      "size": 17910,
-      "sha256": "9ab76b7c39136afa861f2feed109aee33ce39569172d64b9c17b444c53c3404e"
+      "size": 21220,
+      "sha256": "cac55a5eb8b7678c0057c092f44bf5b8be8d433fe41143cbc4c894690afe704d"
     },
     "scripts/board_components.py": {
       "size": 97285,
@@ -216,24 +216,24 @@
       "sha256": "39b38b6cb01b383345ea148d0431f26e1ea842d044fde5f13f40e4aebbfd18b9"
     },
     "scripts/course_review.py": {
-      "size": 10334,
-      "sha256": "7e98a4d750623ebb3080f0f0f16dafd6329201140c5560016fbf1adafc5edf74"
+      "size": 10475,
+      "sha256": "197926ed40e272c553caa64f5a462ac397f51eeaf04520b0657c69994dae3563"
     },
     "scripts/final_review.py": {
       "size": 30916,
       "sha256": "791c8d4334994c3f40db803b4fed4fc7ebb81c01dc760f4312424793289e7632"
     },
     "scripts/harness_gate.py": {
-      "size": 71928,
-      "sha256": "d84cb74468060feb8fe60e794a1397cc7ea352bdf860c8458ab4bf7e14d85be1"
+      "size": 72069,
+      "sha256": "90f1551fc81a3f4139eb7352fb778c70e10e605b5b87d8860d9003e5a55cded4"
     },
     "scripts/layout_solver.py": {
       "size": 33741,
       "sha256": "4e7e1333b21d237bde7607384fe8eab5b41ab9177900a9b5d6711ebcbe77ff03"
     },
     "scripts/lesson_compiler.py": {
-      "size": 20382,
-      "sha256": "02a3cd21e74c5d21a8d898d56f69e634f9a56ab130e1f258e2d40b7bce8a0173"
+      "size": 20523,
+      "sha256": "5b77758f7fd050f4478f5ea541a6512e83a5bf44702d71b6ba6b18c595021cd6"
     },
     "scripts/lesson_policy.py": {
       "size": 33390,
@@ -268,8 +268,8 @@
       "sha256": "0b4b152069b4ad5a0fa3273da027806486247b8f5313f9c5230900cde3368850"
     },
     "scripts/render_lesson.py": {
-      "size": 182813,
-      "sha256": "a85b48fc20d489d44ab08dcb2f304a1facd1d359a037818e34162f109bce9f97"
+      "size": 182954,
+      "sha256": "c2005a30df67e60cc6e2833e4e4d83647d37521e24634b6ec1a3c5de25e3c04e"
     },
     "scripts/render_powerpoint.ps1": {
       "size": 1539,
@@ -312,8 +312,8 @@
       "sha256": "7212eae24f29651db277b815608b9f6afe32d4039bebdfa358a810005f41e6fc"
     },
     "tests/test_integration.py": {
-      "size": 6249,
-      "sha256": "7e187aae7904bf4dabebaf0cd0d3e9559d64b181546574eb1b570ea070bdf0bb"
+      "size": 9020,
+      "sha256": "9bcf13be9c6da2207437e45a539f6381b19fea364363b14773d35aa393deec39"
     },
     "tests/test_lesson_regressions.py": {
       "size": 17171,
